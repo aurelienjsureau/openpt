@@ -178,17 +178,43 @@ pub fn knob(ui: &mut Ui, size: f32, value: &mut f32, range: std::ops::RangeInclu
     }
     let p = ui.painter();
     let c = r.center();
-    let rad = size * 0.38;
+    let rad = size * 0.36;
     let start = std::f32::consts::PI * 0.75;
     let sweep = std::f32::consts::PI * 1.5;
     let k = if hi > lo { ((*value - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
     let at = start + sweep * k;
     let d = vec2(at.cos(), at.sin());
-    p.circle_filled(c + vec2(0.0, 1.0), rad + 1.0, Color32::from_black_alpha(110));
-    rounded_vgradient(p, Rect::from_center_size(c, Vec2::splat(2.0 * rad)), 2.0 * rad, shade(t.knob_bg, 0.18), shade(t.knob_bg, -0.25));
-    p.circle_stroke(c, rad, Stroke::new(1.2, t.knob_ring));
-    p.line_segment([c + d * rad * 0.15, c + d * (rad - 3.2)], Stroke::new(1.6, t.knob_pointer));
-    p.circle_filled(c + d * rad, 2.1, t.counter_text);
+    let light = t.knob_bg.intensity() > 0.5;
+    let body = if light { shade(t.knob_bg, -0.55) } else { t.knob_bg };
+    p.circle_filled(c + vec2(0.0, 1.5), rad + 1.5, Color32::from_black_alpha(120));
+    p.circle_filled(c, rad + 0.6, Color32::from_gray(8));
+    rounded_vgradient(p, Rect::from_center_size(c, Vec2::splat(2.0 * rad)), rad, shade(body, 0.32), shade(body, -0.45));
+    let ridges = 28;
+    for i in 0..ridges {
+        let a = i as f32 / ridges as f32 * std::f32::consts::TAU;
+        let u = vec2(a.cos(), a.sin());
+        let lit = 0.5 - 0.5 * (a + std::f32::consts::FRAC_PI_4 * 3.0).sin();
+        p.line_segment([c + u * (rad * 0.78), c + u * (rad - 0.6)], Stroke::new(1.0, Color32::from_black_alpha(140)));
+        let v = vec2((a + 0.09).cos(), (a + 0.09).sin());
+        p.line_segment([c + v * (rad * 0.8), c + v * (rad - 0.8)], Stroke::new(0.8, Color32::from_white_alpha((14.0 + 46.0 * lit) as u8)));
+    }
+    let cap = rad * 0.72;
+    p.circle_filled(c + vec2(0.0, 0.8), cap + 0.8, Color32::from_black_alpha(130));
+    rounded_vgradient(p, Rect::from_center_size(c, Vec2::splat(2.0 * cap)), cap, shade(body, 0.42), shade(body, -0.2));
+    p.add(egui::Shape::Path(egui::epaint::PathShape::line(
+        (0..=12)
+            .map(|i| {
+                let a = std::f32::consts::PI * (1.05 + 0.6 * i as f32 / 12.0);
+                c + vec2(a.cos(), a.sin()) * (cap - 1.0)
+            })
+            .collect(),
+        Stroke::new(1.0, Color32::from_white_alpha(70)),
+    )));
+    p.line_segment([c + d * cap * 0.2, c + d * (rad - 1.0)], Stroke::new(3.0, Color32::from_black_alpha(150)));
+    p.line_segment([c + d * cap * 0.2, c + d * (rad - 1.0)], Stroke::new(1.7, t.knob_pointer));
+    let led = c + d * (rad + 3.2).min(size * 0.5 - 1.8);
+    p.circle_filled(led, 3.2, t.meter_green.gamma_multiply(0.22));
+    p.circle_filled(led, 1.9, shade(t.meter_green, 0.25));
     resp.on_hover_text(t!(tip))
 }
 
@@ -359,10 +385,12 @@ pub fn fader_with(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, numbers: bool) ->
     let resp = ui.interact(r, id, Sense::click_and_drag());
     let p = ui.painter();
     let slot = fader_slot(r);
-    let cap_w = (r.width() * 0.4).clamp(13.0, 15.0);
+    let cap_w = (r.width() * 0.42).clamp(14.0, 18.0);
+    p.rect_filled(slot.expand(1.0), 2.5, Color32::from_black_alpha(70));
     p.rect_filled(slot, 2.0, t.fader_track);
-    p.vline(slot.min.x + 0.5, slot.min.y + 1.0..=slot.max.y - 1.0, Stroke::new(1.0, Color32::from_black_alpha(120)));
-    p.vline(slot.max.x + 0.5, slot.min.y + 2.0..=slot.max.y - 2.0, Stroke::new(1.0, Color32::from_white_alpha(18)));
+    vgradient(p, Rect::from_x_y_ranges(slot.min.x..=slot.min.x + 1.5, slot.min.y + 1.0..=slot.max.y - 1.0), Color32::from_black_alpha(170), Color32::from_black_alpha(110));
+    p.vline(slot.max.x + 1.0, slot.min.y + 2.0..=slot.max.y - 2.0, Stroke::new(1.0, Color32::from_white_alpha(30)));
+    p.vline(slot.center().x, slot.min.y + 3.0..=slot.max.y - 3.0, Stroke::new(1.0, Color32::from_black_alpha(140)));
     let numbers_x = slot.min.x - 7.0;
     let mut last = f32::NEG_INFINITY;
     for mark in [12.0f32, 6.0, 0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0] {
@@ -376,16 +404,34 @@ pub fn fader_with(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, numbers: bool) ->
     let pos = openpt_model::fader_db_to_pos(db);
     let y = slot.max.y - slot.height() * pos;
     let cap = Rect::from_center_size(pos2(slot.center().x, y), vec2(cap_w, FADER_CAP_H));
-    p.rect_filled(cap.translate(vec2(0.0, 2.0)).expand(1.0), 4.0, Color32::from_black_alpha(80));
+    p.rect_filled(cap.translate(vec2(1.0, 3.0)).expand(1.0), 4.0, Color32::from_black_alpha(90));
     let g = Color32::from_gray;
-    p.rect_filled(cap, 3.0, g(34));
+    p.rect_filled(cap, 2.5, g(26));
     let face = cap.shrink(1.0);
-    rounded_vgradient(p, face, 2.0, g(236), g(104));
-    vgradient(p, Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0), g(214), g(150));
-    p.hline(face.min.x + 2.0..=face.max.x - 2.0, face.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(110)));
-    p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
+    let top = Rect::from_x_y_ranges(face.x_range(), face.min.y..=y - 1.0);
+    let bottom = Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y);
+    rounded_vgradient(p, top, 1.5, g(246), g(150));
+    rounded_vgradient(p, bottom, 1.5, g(222), g(118));
+    let mut mesh = Mesh::default();
+    for half in [top, bottom] {
+        let edge = half.width() * 0.18;
+        let (w, k) = (Color32::from_white_alpha(40), Color32::from_black_alpha(60));
+        quad(&mut mesh, Rect::from_x_y_ranges(half.min.x..=half.min.x + edge, half.y_range()), [w, Color32::TRANSPARENT, w, Color32::TRANSPARENT]);
+        quad(&mut mesh, Rect::from_x_y_ranges(half.max.x - edge..=half.max.x, half.y_range()), [Color32::TRANSPARENT, k, Color32::TRANSPARENT, k]);
+    }
+    p.add(mesh);
+    for half in [top, bottom] {
+        let mut gy = half.min.y + 3.0;
+        while gy < half.max.y - 2.0 {
+            p.hline(half.min.x + 1.5..=half.max.x - 1.5, gy, Stroke::new(1.0, Color32::from_black_alpha(95)));
+            p.hline(half.min.x + 1.5..=half.max.x - 1.5, gy + 1.0, Stroke::new(1.0, Color32::from_white_alpha(70)));
+            gy += 3.0;
+        }
+    }
+    p.hline(face.min.x + 1.0..=face.max.x - 1.0, face.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(160)));
+    p.rect_filled(Rect::from_x_y_ranges(face.x_range(), y - 1.2..=y + 1.2), 0.0, g(18));
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
-        p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
+        p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(20), Stroke::NONE));
     }
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);

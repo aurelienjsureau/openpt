@@ -53,6 +53,22 @@ pub struct Surfaces {
     live: Vec<Option<Live>>,
     failed: Vec<Option<(Controller, f64, String)>>,
     bank: usize,
+    anchor: Option<TrackId>,
+    seen_selection: Vec<TrackId>,
+}
+
+fn follow(bank: usize, width: usize, tracks: &[TrackId], anchor: Option<TrackId>, seen: &[TrackId], selection: &[TrackId]) -> usize {
+    let mut bank = anchor.and_then(|a| tracks.iter().position(|t| *t == a)).unwrap_or(bank);
+    if selection != seen
+        && let Some(first) = tracks.iter().position(|t| selection.contains(t))
+    {
+        if first < bank {
+            bank = first;
+        } else if first >= bank + width {
+            bank = first + 1 - width;
+        }
+    }
+    bank.min(tracks.len().saturating_sub(1))
 }
 
 fn strips(app: &SoundApp) -> Vec<TrackId> {
@@ -120,7 +136,10 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let tracks = strips(app);
     let total_width: usize = cfgs.iter().take(CONTROLLER_ROWS).filter(|c| c.active()).map(Controller::width).sum::<usize>().max(8);
-    app.surfaces.bank = app.surfaces.bank.min(tracks.len().saturating_sub(1));
+    let selection = app.engine.session().edit.selected_tracks.clone();
+    app.surfaces.bank = follow(app.surfaces.bank, total_width, &tracks, app.surfaces.anchor, &app.surfaces.seen_selection, &selection);
+    app.surfaces.seen_selection = selection;
+    app.surfaces.anchor = tracks.get(app.surfaces.bank).copied();
     let mut any = false;
     for row in 0..CONTROLLER_ROWS {
         let Some(mut live) = app.surfaces.live.get_mut(row).and_then(Option::take) else { continue };
@@ -189,6 +208,7 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
                         BankButton::ChannelRight => (bank + 1).min(last),
                         BankButton::BankRight => (bank + total_width).min(last),
                     };
+                    app.surfaces.anchor = tracks.get(app.surfaces.bank).copied();
                 }
                 SurfaceEvent::Alive => {}
             }
@@ -362,5 +382,27 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(tab_key, tab));
     if !open || close {
         app.ui.show_peripherals = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::follow;
+    use openpt_model::TrackId;
+
+    fn ids(n: u64) -> Vec<TrackId> {
+        (1..=n).map(TrackId).collect()
+    }
+
+    #[test]
+    fn the_bank_follows_the_selection_and_its_tracks() {
+        let t = ids(20);
+        assert_eq!(follow(0, 8, &t, Some(t[0]), &[], &[t[11]]), 4);
+        assert_eq!(follow(8, 8, &t, Some(t[8]), &[], &[t[2]]), 2);
+        assert_eq!(follow(0, 8, &t, Some(t[0]), &[], &[t[5]]), 0);
+        assert_eq!(follow(8, 8, &t, Some(t[8]), &[t[15]], &[t[15]]), 8);
+        let mut moved = t.clone();
+        moved.insert(0, TrackId(99));
+        assert_eq!(follow(8, 8, &moved, Some(t[8]), &[], &[]), 9);
     }
 }
