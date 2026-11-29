@@ -549,7 +549,13 @@ pub fn automation_dialog(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else { return };
     let all: Vec<(&str, &str)> =
         std::iter::once((openpt_model::BYPASS_PARAM, "Master Bypass")).chain(info.params.iter().map(|p| (p.id, p.name))).collect();
-    let (left, right): (Vec<_>, Vec<_>) = all.iter().partition(|(id, _)| !ins.is_automated(id));
+    let (left, right): (Vec<&(&str, &str)>, Vec<&(&str, &str)>) = all.iter().partition(|(id, _)| !ins.is_automated(id));
+    let find_id = egui::Id::new(("plugin-automation-find", t, slot));
+    let mut find: String = ctx.data(|d| d.get_temp(find_id)).unwrap_or_default();
+    let words: Vec<String> = find.split_whitespace().map(str::to_lowercase).collect();
+    let left: Vec<&(&str, &str)> = left.into_iter().filter(|(_, n)| words.iter().all(|w| n.to_lowercase().contains(w.as_str()))).collect();
+    let last = app.last_touched(tid, slot, info);
+    let mut show: Option<String> = None;
     let sel_id = egui::Id::new(("plugin-automation-sel", t, slot));
     let mut sel: (Vec<String>, Vec<String>) = ctx.data(|d| d.get_temp(sel_id)).unwrap_or_default();
     let mut open = true;
@@ -564,7 +570,8 @@ pub fn automation_dialog(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(false)
         .fit_screen(ctx)
         .show(ctx, |ui| {
-            let list = |ui: &mut Ui, items: &[&(&str, &str)], chosen: &mut Vec<String>, salt: &str| {
+            let list = |ui: &mut Ui, items: &[&(&str, &str)], chosen: &mut Vec<String>, salt: &str| -> Option<String> {
+                let mut picked = None;
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_min_size(vec2(200.0, 260.0));
                     egui::ScrollArea::vertical().id_salt(salt).max_height(260.0).show(ui, |ui| {
@@ -583,16 +590,32 @@ pub fn automation_dialog(app: &mut SoundApp, ctx: &egui::Context) {
                                 }
                             }
                             if r.double_clicked() {
-                                *chosen = vec![(*id).to_string()];
+                                picked = Some((*id).to_string());
                             }
                         }
                     });
                 });
+                picked
             };
+            if let Some(p) = last {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}: {}", t!("Last touched"), p.name));
+                    if ui.button(t!("Automate")).clicked() {
+                        show = Some(p.id.to_string());
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label(t!("Search"));
+                ui.add(egui::TextEdit::singleline(&mut find).desired_width(200.0));
+            });
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(t!("Controls"));
-                    list(ui, &left, &mut sel.0, "auto-left");
+                    if let Some(id) = list(ui, &left, &mut sel.0, "auto-left") {
+                        sel.0.clear();
+                        change = Some((vec![id], true));
+                    }
                 });
                 ui.vertical(|ui| {
                     ui.add_space(110.0);
@@ -605,7 +628,9 @@ pub fn automation_dialog(app: &mut SoundApp, ctx: &egui::Context) {
                 });
                 ui.vertical(|ui| {
                     ui.label(t!("Automation enabled"));
-                    list(ui, &right, &mut sel.1, "auto-right");
+                    if let Some(id) = list(ui, &right, &mut sel.1, "auto-right") {
+                        show = Some(id);
+                    }
                 });
             });
             ui.horizontal(|ui| {
@@ -618,6 +643,10 @@ pub fn automation_dialog(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| done = ui.button(t!("Done")).clicked());
             });
         });
+    ctx.data_mut(|d| d.insert_temp(find_id, find));
+    if let Some(id) = show {
+        app.automate_param(tid, slot, &id);
+    }
     if let Some((ids, enable)) = change
         && !ids.is_empty()
         && let Err(e) = app.run("mix.insert_automation", json!({"track": t, "slot": slot, "params": ids, "enable": enable}))

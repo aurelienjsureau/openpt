@@ -2591,18 +2591,33 @@ fn note_insert_latency(t: &Track, strip: &mut Strip, pos: Samples) {
     strip.latency = latency.min(MAX_LATENCY);
 }
 
+pub fn param_value_at(lane: &openpt_model::AutomationLane, info: Option<&openpt_dsp::ParamInfo>, at: Samples, default: f32) -> f32 {
+    let Some(info) = info else { return lane.value_at(at, default) };
+    let i = lane.points.partition_point(|p| p.at <= at);
+    let before = i.checked_sub(1).and_then(|k| lane.points.get(k));
+    match (before, lane.points.get(i)) {
+        (Some(a), Some(b)) if !info.is_stepped() && b.at > a.at => {
+            let (x, y) = (info.to_normalized(a.value), info.to_normalized(b.value));
+            info.from_normalized(x + (y - x) * ((at - a.at) as f32 / (b.at - a.at) as f32))
+        }
+        (Some(p), _) | (None, Some(p)) => info.clamp(p.value),
+        (None, None) => default,
+    }
+}
+
 fn apply_params(slot: &mut PluginSlot, ins: &openpt_model::Insert, t: &Track, i: usize, pos: Samples) {
     let Ok(slot_u8) = u8::try_from(i) else {
         return apply_values(slot, ins, |_, v| v);
     };
     let automated = t.mixer.automation_mode.reads()
         && t.automation.iter().any(|l| matches!(&l.param, AutoParam::Plugin { slot, .. } if *slot == slot_u8) && !l.points.is_empty());
+    let info = slot.plugin.info();
     apply_values(slot, ins, |k, val| {
         if automated
             && let Some(l) = t.automation.iter().find(|l| matches!(&l.param, AutoParam::Plugin { slot, param } if *slot == slot_u8 && param == k))
             && !l.points.is_empty()
         {
-            return l.value_at(pos, val);
+            return param_value_at(l, info.param(k), pos, val);
         }
         val
     });
@@ -2615,7 +2630,7 @@ fn apply_params(slot: &mut PluginSlot, ins: &openpt_model::Insert, t: &Track, i:
             continue;
         }
         let Some(pi) = slot.plugin.info().param(param) else { continue };
-        let v = l.value_at(pos, pi.default);
+        let v = param_value_at(l, Some(pi), pos, pi.default);
         if slot.plugin.param(param).is_none_or(|cur| cur.to_bits() != v.to_bits()) {
             slot.plugin.set_param(param, v);
         }

@@ -592,6 +592,11 @@ fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let place = if instrument { "instrument".to_string() } else { char::from(b'a'.saturating_add(slot as u8)).to_string() };
         let mut open = true;
         let builtin = !instrument && !openpt_mix::is_third_party(&ins.plugin);
+        let mut ins = ins;
+        if !instrument {
+            ins.params.extend(app.automated_values(tid, slot));
+        }
+        let ins = ins;
         let window = egui::Window::new(format!("{tname} · {place} · {}", info.name))
             .id(egui::Id::new((if builtin { "plugin-panel" } else { "plugin" }, tid.0, slot)))
             .open(&mut open)
@@ -675,8 +680,7 @@ fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         if !instrument {
                             name.on_hover_text(t!("Right-click: show its automation")).context_menu(|ui| {
                                 if ui.button(t!("Show Automation Lane")).clicked() {
-                                    let view = format!("plugin:{}:{}", char::from(b'a'.saturating_add(slot as u8)), p.id);
-                                    let _ = app.run("track.view", json!({"tracks": [tid.0], "view": view}));
+                                    app.automate_param(tid, slot, p.id);
                                     ui.close();
                                 }
                             });
@@ -693,6 +697,13 @@ fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 });
                             x = idx as f32;
                             r.response
+                        } else if matches!(p.taper, openpt_dsp::Taper::Curve(_)) {
+                            let mut k = p.to_normalized(x);
+                            let r = ui.add(egui::Slider::new(&mut k, 0.0..=1.0).show_value(false));
+                            if r.changed() {
+                                x = p.from_normalized(k);
+                            }
+                            r
                         } else {
                             let mut sl = egui::Slider::new(&mut x, p.min..=p.max).show_value(false);
                             if instrument && crate::sampler_window::whole_number(&ins.plugin, p.id) {

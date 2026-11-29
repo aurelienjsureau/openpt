@@ -72,22 +72,26 @@ fn a_sends_level_opens_its_send_window() {
 #[test]
 fn escape_closes_the_send_window_after_menus_and_typing() {
     let (mut h, vox) = harness();
-    h.get_by_label("Send A level").click();
-    h.run_steps(3);
-
     let at = h.get_by_label("Send A level").rect().center();
     h.hover_at(at);
     for pressed in [true, false] {
         h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
     }
     h.run_steps(3);
-    assert!(h.query_by_label("Pre-fader").is_some(), "the send's options menu is open");
-    h.key_press(egui::Key::Escape);
-    h.run_steps(3);
-    assert!(h.query_by_label("Pre-fader").is_none());
-    assert_eq!(h.state().ui.send_window, Some((vox, 0)), "that Escape only closed the menu");
+    assert_eq!(h.state().ui.send_window, Some((vox, 0)), "right-click on a send opens its send window");
 
     let fader = h.get_by_label("Send level").rect();
+    h.hover_at(fader.center());
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: fader.center(), button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    assert!(h.query_by_label("MIDI Learn").is_some(), "the send fader's options menu is open");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("MIDI Learn").is_none());
+    assert_eq!(h.state().ui.send_window, Some((vox, 0)), "that Escape only closed the menu");
+
     let field = egui::pos2(fader.center().x, fader.max.y + 10.0);
     h.hover_at(field);
     press(&mut h, field, true, Modifiers::NONE);

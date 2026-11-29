@@ -108,7 +108,7 @@ pub fn no_denormals() {
     prio::no_denormals();
 }
 
-pub(crate) fn exit_skipping_unload(code: i32) -> ! {
+pub fn exit_skipping_unload(code: i32) -> ! {
     prio::exit_skipping_unload(code)
 }
 

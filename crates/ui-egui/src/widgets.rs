@@ -158,6 +158,25 @@ pub(crate) fn selector_box_with_tooltip(ui: &mut Ui, width: f32, height: f32, te
     resp.on_hover_text(t!(tooltip))
 }
 
+fn skin_texture(ctx: &egui::Context, name: &'static str, png: &'static [u8]) -> egui::TextureId {
+    let key = egui::Id::new(("skin", name));
+    if let Some(h) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return h.id();
+    }
+    let Ok(img) = image::load_from_memory(png).map(|i| i.to_rgba8()) else {
+        return egui::TextureId::default();
+    };
+    let size = [img.width() as usize, img.height() as usize];
+    let h = ctx.load_texture(
+        format!("skin-{name}"),
+        egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+        egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+    );
+    let id = h.id();
+    ctx.data_mut(|d| d.insert_temp(key, h));
+    id
+}
+
 pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response {
     knob(ui, size, value, -1.0..=1.0, 0.0, tip)
 }
@@ -184,34 +203,14 @@ pub fn knob(ui: &mut Ui, size: f32, value: &mut f32, range: std::ops::RangeInclu
     let k = if hi > lo { ((*value - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
     let at = start + sweep * k;
     let d = vec2(at.cos(), at.sin());
-    let light = t.knob_bg.intensity() > 0.5;
-    let body = if light { shade(t.knob_bg, -0.55) } else { t.knob_bg };
     p.circle_filled(c + vec2(0.0, 1.5), rad + 1.5, Color32::from_black_alpha(120));
-    p.circle_filled(c, rad + 0.6, Color32::from_gray(8));
-    rounded_vgradient(p, Rect::from_center_size(c, Vec2::splat(2.0 * rad)), rad, shade(body, 0.32), shade(body, -0.45));
-    let ridges = 28;
-    for i in 0..ridges {
-        let a = i as f32 / ridges as f32 * std::f32::consts::TAU;
-        let u = vec2(a.cos(), a.sin());
-        let lit = 0.5 - 0.5 * (a + std::f32::consts::FRAC_PI_4 * 3.0).sin();
-        p.line_segment([c + u * (rad * 0.78), c + u * (rad - 0.6)], Stroke::new(1.0, Color32::from_black_alpha(140)));
-        let v = vec2((a + 0.09).cos(), (a + 0.09).sin());
-        p.line_segment([c + v * (rad * 0.8), c + v * (rad - 0.8)], Stroke::new(0.8, Color32::from_white_alpha((14.0 + 46.0 * lit) as u8)));
-    }
-    let cap = rad * 0.72;
-    p.circle_filled(c + vec2(0.0, 0.8), cap + 0.8, Color32::from_black_alpha(130));
-    rounded_vgradient(p, Rect::from_center_size(c, Vec2::splat(2.0 * cap)), cap, shade(body, 0.42), shade(body, -0.2));
-    p.add(egui::Shape::Path(egui::epaint::PathShape::line(
-        (0..=12)
-            .map(|i| {
-                let a = std::f32::consts::PI * (1.05 + 0.6 * i as f32 / 12.0);
-                c + vec2(a.cos(), a.sin()) * (cap - 1.0)
-            })
-            .collect(),
-        Stroke::new(1.0, Color32::from_white_alpha(70)),
-    )));
-    p.line_segment([c + d * cap * 0.2, c + d * (rad - 1.0)], Stroke::new(3.0, Color32::from_black_alpha(150)));
-    p.line_segment([c + d * cap * 0.2, c + d * (rad - 1.0)], Stroke::new(1.7, t.knob_pointer));
+    let face = Rect::from_center_size(c, Vec2::splat(2.0 * (rad + 0.6)));
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    p.image(skin_texture(ui.ctx(), "knob_body", include_bytes!("../assets/skin/knob_body.png")), face, uv, Color32::WHITE);
+    let mut mesh = Mesh::with_texture(skin_texture(ui.ctx(), "knob_pointer", include_bytes!("../assets/skin/knob_pointer.png")));
+    mesh.add_rect_with_uv(face, uv, Color32::WHITE);
+    mesh.rotate(egui::emath::Rot2::from_angle(at + std::f32::consts::FRAC_PI_2), c);
+    p.add(mesh);
     let led = c + d * (rad + 3.2).min(size * 0.5 - 1.8);
     p.circle_filled(led, 3.2, t.meter_green.gamma_multiply(0.22));
     p.circle_filled(led, 1.9, shade(t.meter_green, 0.25));
@@ -385,10 +384,15 @@ pub fn fader_with(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, numbers: bool) ->
     let resp = ui.interact(r, id, Sense::click_and_drag());
     let p = ui.painter();
     let slot = fader_slot(r);
-    let cap_w = (r.width() * 0.42).clamp(14.0, 18.0);
+    let cap_w = (r.width() * 0.42).clamp(14.0, 20.0);
     p.rect_filled(slot.expand(1.0), 2.5, Color32::from_black_alpha(70));
     p.rect_filled(slot, 2.0, t.fader_track);
-    vgradient(p, Rect::from_x_y_ranges(slot.min.x..=slot.min.x + 1.5, slot.min.y + 1.0..=slot.max.y - 1.0), Color32::from_black_alpha(170), Color32::from_black_alpha(110));
+    vgradient(
+        p,
+        Rect::from_x_y_ranges(slot.min.x..=slot.min.x + 1.5, slot.min.y + 1.0..=slot.max.y - 1.0),
+        Color32::from_black_alpha(170),
+        Color32::from_black_alpha(110),
+    );
     p.vline(slot.max.x + 1.0, slot.min.y + 2.0..=slot.max.y - 2.0, Stroke::new(1.0, Color32::from_white_alpha(30)));
     p.vline(slot.center().x, slot.min.y + 3.0..=slot.max.y - 3.0, Stroke::new(1.0, Color32::from_black_alpha(140)));
     let numbers_x = slot.min.x - 7.0;
@@ -403,36 +407,14 @@ pub fn fader_with(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, numbers: bool) ->
     }
     let pos = openpt_model::fader_db_to_pos(db);
     let y = slot.max.y - slot.height() * pos;
-    let cap = Rect::from_center_size(pos2(slot.center().x, y), vec2(cap_w, FADER_CAP_H));
+    let cap = Rect::from_min_size(pos2(slot.center().x - cap_w * 0.5, y - FADER_CAP_H * 0.545), vec2(cap_w, FADER_CAP_H));
     p.rect_filled(cap.translate(vec2(1.0, 3.0)).expand(1.0), 4.0, Color32::from_black_alpha(90));
-    let g = Color32::from_gray;
-    p.rect_filled(cap, 2.5, g(26));
-    let face = cap.shrink(1.0);
-    let top = Rect::from_x_y_ranges(face.x_range(), face.min.y..=y - 1.0);
-    let bottom = Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y);
-    rounded_vgradient(p, top, 1.5, g(246), g(150));
-    rounded_vgradient(p, bottom, 1.5, g(222), g(118));
-    let mut mesh = Mesh::default();
-    for half in [top, bottom] {
-        let edge = half.width() * 0.18;
-        let (w, k) = (Color32::from_white_alpha(40), Color32::from_black_alpha(60));
-        quad(&mut mesh, Rect::from_x_y_ranges(half.min.x..=half.min.x + edge, half.y_range()), [w, Color32::TRANSPARENT, w, Color32::TRANSPARENT]);
-        quad(&mut mesh, Rect::from_x_y_ranges(half.max.x - edge..=half.max.x, half.y_range()), [Color32::TRANSPARENT, k, Color32::TRANSPARENT, k]);
-    }
-    p.add(mesh);
-    for half in [top, bottom] {
-        let mut gy = half.min.y + 3.0;
-        while gy < half.max.y - 2.0 {
-            p.hline(half.min.x + 1.5..=half.max.x - 1.5, gy, Stroke::new(1.0, Color32::from_black_alpha(95)));
-            p.hline(half.min.x + 1.5..=half.max.x - 1.5, gy + 1.0, Stroke::new(1.0, Color32::from_white_alpha(70)));
-            gy += 3.0;
-        }
-    }
-    p.hline(face.min.x + 1.0..=face.max.x - 1.0, face.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(160)));
-    p.rect_filled(Rect::from_x_y_ranges(face.x_range(), y - 1.2..=y + 1.2), 0.0, g(18));
-    for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
-        p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(20), Stroke::NONE));
-    }
+    p.image(
+        skin_texture(ui.ctx(), "fader_cap", include_bytes!("../assets/skin/fader_cap.png")),
+        cap,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);
     }

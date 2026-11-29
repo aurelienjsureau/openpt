@@ -1035,11 +1035,11 @@ fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, 
         beat_triggers(app, &painter, &s, tl, lane);
     }
     if let Some(p) = &auto_view {
-        draw_automation(&painter, &s, track, p, tl, lane);
+        draw_automation(app, &painter, &s, track, p, tl, lane);
     }
     if track.kind == TrackKind::Master || track.kind == TrackKind::Aux || track.kind == TrackKind::Vca {
         let p = auto_view.clone().unwrap_or(AutoParam::Volume);
-        draw_automation(&painter, &s, track, &p, tl, lane);
+        draw_automation(app, &painter, &s, track, &p, tl, lane);
     }
     let sel = s.edit.selection;
     if selected && !sel.is_empty() {
@@ -1872,10 +1872,23 @@ fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
             .chain(info.params.iter().map(|p| (p.id, p.name)))
             .filter(|(pid, _)| app.automation_enabled(track.id, slot, pid))
             .collect();
-        if shown.is_empty() {
-            continue;
-        }
-        ui.menu_button(info.name, |ui| {
+        let title = format!("{} · {}", (b'A' + slot as u8) as char, info.name);
+        let last = app.learn.last_param.clone().filter(|(t, n, _)| (*t, *n) == (track.id, slot)).and_then(|(_, _, p)| info.param(&p));
+        ui.menu_button(title, |ui| {
+            if let Some(p) = last
+                && ui.button(format!("{}: {}", t!("Automate Last Touched"), p.name)).clicked()
+            {
+                app.automate_param(track.id, slot, p.id);
+                ui.close();
+            }
+            if ui.button(t!("Choose Parameters...")).clicked() {
+                crate::plugin_ui::open_automation_dialog(ui.ctx(), track.id, slot);
+                ui.close();
+            }
+            if shown.is_empty() {
+                return;
+            }
+            ui.separator();
             let max_h = (ui.ctx().content_rect().height() - 80.0).max(160.0);
             egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
                 for (pid, name) in shown {
@@ -2412,33 +2425,27 @@ fn crossfade_partner<'a>(track: &'a Track, clip: &Clip) -> Option<&'a Clip> {
     p.clips.get(i.checked_sub(1)?).filter(|c| c.end() > clip.start)
 }
 
-fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect) {
+fn draw_automation(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect) {
     let t = Tokens::current();
-    let (lo, hi, _) = p.range();
-    let (lo, hi) = if matches!(p, AutoParam::Volume | AutoParam::SendLevel(_)) {
-        (-60.0f32, 12.0f32)
-    } else if matches!(p, AutoParam::Plugin { .. }) {
-        plugin_range(track, p)
-    } else {
-        (lo, hi)
-    };
+    let scale = auto_range(track, p);
     let def = auto_default(track, p);
-    let yv = |v: f32| -> f32 {
-        let k = ((v.clamp(lo, hi) - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
-        lane.max.y - 4.0 - k * (lane.height() - 8.0)
-    };
+    let yv = |v: f32| auto_y(lane, scale, v);
     let lanes = track.lane(p);
     let pts: Vec<(f32, f32)> = match lanes {
         Some(l) if !l.points.is_empty() => {
             let mut v: Vec<(f32, f32)> = Vec::new();
-            v.push((lane.min.x, yv(l.value_at(sample_at(s, tl, lane.min.x), def))));
+            v.push((lane.min.x, yv(scale.value_at(l, sample_at(s, tl, lane.min.x), def))));
             for pt in &l.points {
                 let x = x_of(s, tl, pt.at);
                 if x > lane.min.x && x < lane.max.x {
+                    if scale.step {
+                        let last = v.last().map_or(yv(def), |p| p.1);
+                        v.push((x, last));
+                    }
                     v.push((x, yv(pt.value)));
                 }
             }
-            v.push((lane.max.x, yv(l.value_at(sample_at(s, tl, lane.max.x), def))));
+            v.push((lane.max.x, yv(scale.value_at(l, sample_at(s, tl, lane.max.x), def))));
             v
         }
         _ => vec![(lane.min.x, yv(def)), (lane.max.x, yv(def))],
@@ -2453,35 +2460,75 @@ fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &Auto
             }
         }
     }
-    painter.text(
-        pos2(lane.min.x + 6.0, lane.min.y + 9.0),
-        Align2::LEFT_CENTER,
-        track_view_label(track, &automation_id(p)),
-        regular(10.0),
-        t.text_dim,
-    );
-}
-
-fn plugin_range(track: &Track, p: &AutoParam) -> (f32, f32) {
-    if let AutoParam::Plugin { slot, param } = p
-        && let Some(Some(ins)) = track.mixer.inserts.get(usize::from(*slot))
-        && let Some(info) = crate::mix_window::plugin_info(&ins.plugin)
-        && let Some(pi) = info.param(param)
+    let mut label = track_view_label(track, &automation_id(p));
+    if let Some((_, info)) = plugin_param(track, p)
+        && let AutoParam::Plugin { slot, param } = p
     {
-        return (pi.min, pi.max);
+        let hover = painter.ctx().pointer_hover_pos().filter(|q| lane.contains(*q));
+        let at = hover.map_or(app.engine.transport.position, |q| sample_at(s, tl, q.x));
+        let v = lanes.map_or(def, |l| scale.value_at(l, at, def));
+        let text = app.player.as_ref().and_then(|pl| pl.editor_value_text(track.id, usize::from(*slot), param, v)).unwrap_or_else(|| info.format(v));
+        label = format!("{label}: {text}");
     }
-    (0.0, 1.0)
+    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, label, regular(10.0), t.text_dim);
 }
 
-fn auto_range(track: &Track, p: &AutoParam) -> (f32, f32) {
-    if matches!(p, AutoParam::Volume | AutoParam::SendLevel(_)) {
-        (-60.0, 12.0)
-    } else if matches!(p, AutoParam::Plugin { .. }) {
-        plugin_range(track, p)
-    } else {
-        let (lo, hi, _) = p.range();
-        (lo, hi)
+#[derive(Clone, Copy)]
+struct LaneScale {
+    lo: f32,
+    hi: f32,
+    info: Option<&'static openpt_dsp::ParamInfo>,
+    step: bool,
+}
+
+impl LaneScale {
+    fn k(&self, v: f32) -> f32 {
+        match self.info {
+            Some(i) => i.to_normalized(v),
+            None => ((v.clamp(self.lo, self.hi) - self.lo) / (self.hi - self.lo).max(1e-6)).clamp(0.0, 1.0),
+        }
     }
+
+    fn v(&self, k: f32) -> f32 {
+        match self.info {
+            Some(i) => i.from_normalized(k),
+            None => self.lo + (self.hi - self.lo) * k.clamp(0.0, 1.0),
+        }
+    }
+
+    fn value_at(&self, l: &openpt_model::AutomationLane, at: Samples, def: f32) -> f32 {
+        openpt_mix::param_value_at(l, self.info, at, def)
+    }
+
+    fn travel(&self) -> f32 {
+        if self.info.is_some() { 1.0 } else { self.hi - self.lo }
+    }
+}
+
+fn plugin_param<'a>(track: &'a Track, p: &AutoParam) -> Option<(&'a openpt_model::Insert, &'static openpt_dsp::ParamInfo)> {
+    let AutoParam::Plugin { slot, param } = p else { return None };
+    let ins = track.mixer.inserts.get(usize::from(*slot))?.as_ref()?;
+    Some((ins, crate::mix_window::plugin_info(&ins.plugin)?.param(param)?))
+}
+
+fn auto_range(track: &Track, p: &AutoParam) -> LaneScale {
+    let (lo, hi, _) = p.range();
+    match p {
+        AutoParam::Volume | AutoParam::SendLevel(_) => LaneScale { lo: -60.0, hi: 12.0, info: None, step: false },
+        AutoParam::Plugin { .. } => match plugin_param(track, p) {
+            Some((_, i)) => LaneScale { lo: i.min, hi: i.max, info: Some(i), step: i.is_stepped() },
+            None => LaneScale { lo: 0.0, hi: 1.0, info: None, step: true },
+        },
+        _ => LaneScale { lo, hi, info: None, step: matches!(p, AutoParam::Mute | AutoParam::SendMute(_)) },
+    }
+}
+
+thread_local! {
+    static PARAM_NOW: std::cell::RefCell<std::collections::HashMap<(u64, usize, String), f32>> = std::cell::RefCell::default();
+}
+
+pub(crate) fn set_params_now(values: std::collections::HashMap<(u64, usize, String), f32>) {
+    PARAM_NOW.with(|m| *m.borrow_mut() = values);
 }
 
 fn auto_default(track: &Track, p: &AutoParam) -> f32 {
@@ -2501,17 +2548,24 @@ fn auto_default(track: &Track, p: &AutoParam) -> f32 {
             let sp = track.mixer.surround.unwrap_or_else(|| openpt_model::SurroundPan::from_stereo(track.mixer.pan.first().copied().unwrap_or(0.0)));
             [sp.x, sp.y, sp.z, sp.divergence].get(usize::from(*a)).copied().unwrap_or(0.0)
         }
-        AutoParam::Plugin { .. } => 0.0,
+        AutoParam::Plugin { slot, param } => {
+            let slot = usize::from(*slot);
+            let Some(Some(ins)) = track.mixer.inserts.get(slot) else { return 0.0 };
+            if param == openpt_model::BYPASS_PARAM {
+                return f32::from(u8::from(ins.bypass));
+            }
+            let now = PARAM_NOW.with(|m| m.borrow().get(&(track.id.0, slot, param.clone())).copied());
+            now.or_else(|| ins.params.get(param).copied()).or_else(|| plugin_param(track, p).map(|(_, i)| i.default)).unwrap_or(0.0)
+        }
     }
 }
 
-fn auto_y(lane: Rect, (lo, hi): (f32, f32), v: f32) -> f32 {
-    let k = ((v.clamp(lo, hi) - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
-    lane.max.y - 4.0 - k * (lane.height() - 8.0)
+fn auto_y(lane: Rect, scale: LaneScale, v: f32) -> f32 {
+    lane.max.y - 4.0 - scale.k(v) * (lane.height() - 8.0)
 }
 
-fn auto_value(lane: Rect, (lo, hi): (f32, f32), y: f32) -> f32 {
-    lo + (hi - lo) * ((lane.max.y - 4.0 - y) / (lane.height() - 8.0)).clamp(0.0, 1.0)
+fn auto_value(lane: Rect, scale: LaneScale, y: f32) -> f32 {
+    scale.v(((lane.max.y - 4.0 - y) / (lane.height() - 8.0).max(1.0)).clamp(0.0, 1.0))
 }
 
 fn gain_span(s: &Session, lane: Rect) -> (f32, f32) {
@@ -2562,10 +2616,10 @@ fn line_hit(s: &Session, track: &Track, lane: Rect, tl: Rect, q: Pos2, tool: Too
         let range = auto_range(track, &param);
         let def = auto_default(track, &param);
         let lane_pts = track.lane(&param);
-        let per_px = (range.1 - range.0) / (lane.height() - 8.0).max(1.0);
+        let per_px = range.travel() / (lane.height() - 8.0).max(1.0);
         let point =
             lane_pts.and_then(|l| nearest_point(q, l.points.iter().map(|pt| (pt.at, pos2(x_of(s, tl, pt.at), auto_y(lane, range, pt.value))))));
-        let line = lane_pts.map_or(def, |l| l.value_at(at, def));
+        let line = lane_pts.map_or(def, |l| range.value_at(l, at, def));
         if let Some((pt, c)) = point {
             return Some(LineHit::Auto { param, point: Some(pt), at, value: line, per_px, grab: c - q, segment: None });
         }
@@ -3046,19 +3100,8 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
             }
             Tool::Pencil => {
                 if let Some(param) = &auto_view {
-                    let (lo, hi, _) = param.range();
-                    let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
-                        (-60.0, 12.0)
-                    } else if matches!(param, AutoParam::Plugin { .. }) {
-                        plugin_range(track, param)
-                    } else {
-                        (lo, hi)
-                    };
-                    let k = ((lane.max.y - 4.0 - p.y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
-                    let _ = app.run(
-                        "automation.set_point",
-                        json!({"track": track.id.0, "param": automation_id(param), "at": at, "value": lo + (hi - lo) * k}),
-                    );
+                    let value = auto_value(lane, auto_range(track, param), p.y);
+                    let _ = app.run("automation.set_point", json!({"track": track.id.0, "param": automation_id(param), "at": at, "value": value}));
                 } else if track.kind.is_midi() && hit.is_none() {
                     new_midi_clip(app, &s, track.id, at, at);
                 } else if let Some(c) = hit.as_ref().filter(|c| matches!(c.content, ClipContent::Midi { .. })) {
@@ -3213,13 +3256,22 @@ fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
         Some(Gesture::LineTrim { track, param, clip, start, end, points_only, anchor_y, per_px, applied }) => {
-            let total = (*anchor_y - p.y) * *per_px;
+            let scale = param
+                .as_deref()
+                .and_then(AutoParam::parse)
+                .filter(|ap| matches!(ap, AutoParam::Plugin { .. }))
+                .and_then(|ap| Some(auto_range(s.track(*track)?, &ap)));
+            let mut total = (*anchor_y - p.y) * *per_px;
+            if let Some(sc) = scale.filter(|sc| sc.step) {
+                let steps = (sc.hi - sc.lo).max(1.0);
+                total = (total * steps).round() / steps;
+            }
             let inc = total - *applied;
             if inc.abs() > 1e-4 {
                 let r = match (param.as_deref(), clip) {
                     (Some(pid), _) => app.engine.execute_merged(
                         "automation.trim_range",
-                        &json!({"track": track.0, "param": pid, "start": *start, "end": *end, "delta": inc, "points_only": *points_only}),
+                        &json!({"track": track.0, "param": pid, "start": *start, "end": *end, "delta": inc, "points_only": *points_only, "normalized": scale.is_some()}),
                         &format!("line_trim:{}", track.0),
                     ),
                     (None, Some(c)) => app.engine.execute_merged(
@@ -3262,17 +3314,9 @@ fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
             {
                 let lane = lane_rect(t, rect(*row), tl);
-                let (lo, hi, _) = param.range();
-                let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
-                    (-60.0, 12.0)
-                } else if matches!(param, AutoParam::Plugin { .. }) {
-                    plugin_range(t, &param)
-                } else {
-                    (lo, hi)
-                };
-                let k = ((lane.max.y - 4.0 - p.y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
+                let value = auto_value(lane, auto_range(t, &param), p.y);
                 if points.last().is_none_or(|(a, _)| (at - a).abs() as f64 > s.edit.zoom.samples_per_px * 3.0) {
-                    points.push((at, lo + (hi - lo) * k));
+                    points.push((at, value));
                 }
             }
         }
@@ -4980,6 +5024,28 @@ mod tests {
         drag(&mut h, grab, release);
         let want: Vec<TrackId> = [1, 0, 2, 3].iter().map(|&i| before[i]).collect();
         assert_eq!(order(&h), want);
+    }
+
+    #[test]
+    fn an_empty_plugin_lane_sits_at_the_current_value_on_its_own_curve() {
+        let mut engine = openpt_engine::demo::demo_engine();
+        let info = openpt_dsp::plugin_info("eq_7band").unwrap();
+        let p = info.params.iter().find(|p| p.taper == openpt_dsp::Taper::Log && p.min > 0.0).unwrap();
+        let t = engine.session().track_by_name("Kick").unwrap().id;
+        let mut ins = openpt_model::Insert::new("eq_7band");
+        let value = p.from_normalized(0.75);
+        ins.params.insert(p.id.to_string(), value);
+        engine.session_mut().track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let track = engine.session().track(t).unwrap();
+        let param = AutoParam::Plugin { slot: 0, param: p.id.into() };
+        let lane = Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 108.0));
+        let scale = auto_range(track, &param);
+        let y = auto_y(lane, scale, auto_default(track, &param));
+        assert!((y - (104.0 - 75.0)).abs() < 0.1, "{y}");
+        assert!((p.to_normalized(auto_value(lane, scale, y)) - 0.75).abs() < 1e-3);
+        let untouched = AutoParam::Plugin { slot: 0, param: info.params.iter().find(|q| q.id != p.id).unwrap().id.into() };
+        let q = info.params.iter().find(|q| q.id != p.id).unwrap();
+        assert_eq!(auto_default(track, &untouched), q.default);
     }
 
     #[test]

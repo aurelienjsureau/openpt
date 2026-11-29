@@ -217,7 +217,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim Automation",
             [],
             None,
-            "{track, param, start, end, delta, points_only?} — offsets the segment, anchored just outside (points_only: moves the breakpoints alone)",
+            "{track, param, start, end, delta, points_only?, normalized?} — offsets the segment, anchored just outside (points_only: moves the breakpoints alone; normalized: `delta` is a share of a plug-in parameter's travel)",
             always,
             trim_range
         ),
@@ -751,10 +751,29 @@ fn trim_range(e: &mut Engine, p: &Value) -> Result<Value> {
     let delta = p.get("delta").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(id, "`delta` required"))? as f32;
     let tr = e.session_mut().track_mut(t).ok_or_else(|| bad(id, "no such track"))?;
     let def = current_value(tr, &param);
-    if bool_or(p, "points_only", false) {
-        tr.lane_mut(&param).offset_points(start, end, delta);
+    let points_only = bool_or(p, "points_only", false);
+    let info = if bool_or(p, "normalized", false) { lane_info(tr, &param) } else { None };
+    let lane = tr.lane_mut(&param);
+    let Some(info) = info else {
+        if points_only {
+            lane.offset_points(start, end, delta);
+        } else {
+            lane.trim_range(start, end, delta, def);
+        }
+        return Ok(json!({}));
+    };
+    let old = lane.points.clone();
+    for pt in &mut lane.points {
+        pt.value = info.to_normalized(pt.value);
+    }
+    if points_only {
+        lane.offset_points(start, end, delta);
     } else {
-        tr.lane_mut(&param).trim_range(start, end, delta, def);
+        lane.trim_range(start, end, delta, info.to_normalized(def));
+    }
+    for pt in &mut lane.points {
+        let kept = old.iter().find(|o| o.at == pt.at && (pt.at < start || pt.at > end));
+        pt.value = kept.map_or_else(|| info.from_normalized(pt.value), |o| o.value);
     }
     Ok(json!({}))
 }
@@ -785,6 +804,12 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+fn lane_info(tr: &openpt_model::Track, param: &AutoParam) -> Option<&'static openpt_dsp::ParamInfo> {
+    let AutoParam::Plugin { slot, param } = param else { return None };
+    let ins = tr.mixer.inserts.get(usize::from(*slot)).and_then(Option::as_ref)?;
+    super::vst3::plugin_info(&ins.plugin)?.param(param)
+}
+
 pub(crate) fn current_value(tr: &openpt_model::Track, param: &AutoParam) -> f32 {
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
@@ -802,7 +827,12 @@ pub(crate) fn current_value(tr: &openpt_model::Track, param: &AutoParam) -> f32 
             .inserts
             .get(usize::from(*slot))
             .and_then(Option::as_ref)
-            .and_then(|i| if param == openpt_model::BYPASS_PARAM { Some(f32::from(u8::from(i.bypass))) } else { i.params.get(param).copied() })
+            .and_then(|i| {
+                if param == openpt_model::BYPASS_PARAM {
+                    return Some(f32::from(u8::from(i.bypass)));
+                }
+                i.params.get(param).copied().or_else(|| super::vst3::plugin_info(&i.plugin)?.param(param).map(|pi| pi.default))
+            })
             .unwrap_or(0.0),
     }
 }
@@ -833,8 +863,21 @@ fn thin(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     let mut n = 0;
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
-            for l in &mut tr.automation {
-                n += l.thin(tol);
+            let infos: Vec<_> = tr.automation.iter().map(|l| lane_info(tr, &l.param)).collect();
+            for (l, info) in tr.automation.iter_mut().zip(infos) {
+                let Some(info) = info else {
+                    n += l.thin(tol);
+                    continue;
+                };
+                if info.is_stepped() {
+                    continue;
+                }
+                let mut scaled = l.clone();
+                for pt in &mut scaled.points {
+                    pt.value = info.to_normalized(pt.value);
+                }
+                n += scaled.thin(tol / 100.0);
+                l.points.retain(|pt| scaled.points.iter().any(|k| k.at == pt.at));
             }
         }
     }

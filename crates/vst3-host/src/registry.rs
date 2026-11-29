@@ -186,6 +186,27 @@ pub(crate) fn unit_from_label(units: &str) -> Unit {
     }
 }
 
+const CURVE_POINTS: usize = 65;
+
+pub(crate) fn taper_of(lo: f64, hi: f64, plain: impl Fn(f64) -> Option<f64>) -> Taper {
+    let Some(mid) = plain(0.5) else { return Taper::Linear };
+    if lo > 0.0 && (mid - (lo * hi).sqrt()).abs() <= 0.01 * (lo * hi).sqrt() && (mid - (lo + hi) / 2.0).abs() > 0.01 * (hi - lo) {
+        return Taper::Log;
+    }
+    let off_line = |n: f64| plain(n).is_some_and(|v| (v - (lo + (hi - lo) * n)).abs() > 0.005 * (hi - lo));
+    if ![0.1, 0.25, 0.5, 0.75, 0.9].into_iter().any(off_line) {
+        return Taper::Linear;
+    }
+    let mut points = Vec::with_capacity(CURVE_POINTS);
+    for i in 0..CURVE_POINTS {
+        match plain(i as f64 / (CURVE_POINTS - 1) as f64) {
+            Some(v) if v.is_finite() && points.last().is_none_or(|last| v as f32 >= *last) => points.push(v as f32),
+            _ => return Taper::Linear,
+        }
+    }
+    Taper::Curve(Box::leak(points.into_boxed_slice()))
+}
+
 fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     let dn = inst.normalized_value(p.id).unwrap_or(p.default_normalized);
     let name = if p.title.is_empty() { format!("Param {}", p.id) } else { p.title.clone() };
@@ -218,16 +239,7 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     match (inst.to_plain(p.id, 0.0), inst.to_plain(p.id, 1.0)) {
         (Some(lo), Some(hi)) if hi > lo && (lo as f32).is_finite() && (hi as f32).is_finite() && (hi as f32) > (lo as f32) => {
             let default = inst.to_plain(p.id, dn).map_or(lo, |d| d.clamp(lo, hi));
-            let taper = match inst.to_plain(p.id, 0.5) {
-                Some(mid)
-                    if lo > 0.0
-                        && ((mid - (lo * hi).sqrt()).abs() <= 0.01 * (lo * hi).sqrt())
-                        && (mid - (lo + hi) / 2.0).abs() > 0.01 * (hi - lo) =>
-                {
-                    Taper::Log
-                }
-                _ => Taper::Linear,
-            };
+            let taper = taper_of(lo, hi, |n| inst.to_plain(p.id, n));
             ParamInfo { min: lo as f32, max: hi as f32, default: default as f32, unit, taper, ..base }
         }
         _ => ParamInfo { default: dn as f32, unit, ..base },
@@ -308,6 +320,21 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taper_is_read_from_the_plugin_itself() {
+        let line = |n: f64| Some(-30.0 + 60.0 * n);
+        assert_eq!(super::taper_of(-30.0, 30.0, line), openpt_dsp::Taper::Linear);
+        let log = |n: f64| Some(20.0 * 1000f64.powf(n));
+        assert_eq!(super::taper_of(20.0, 20_000.0, log), openpt_dsp::Taper::Log);
+        let skew = |n: f64| Some(5000.0 * n.powf(3.3));
+        match super::taper_of(0.0, 5000.0, skew) {
+            openpt_dsp::Taper::Curve(c) => assert!((c[32] - 5000.0 * 0.5f32.powf(3.3)).abs() < 1.0, "{}", c[32]),
+            other => panic!("{other:?}"),
+        }
+        let wild = |n: f64| Some((n * 20.0).sin());
+        assert_eq!(super::taper_of(0.0, 1.0, wild), openpt_dsp::Taper::Linear);
+    }
 
     #[test]
     #[ignore = "needs an installed plug-in (OPENPT_PROBE)"]

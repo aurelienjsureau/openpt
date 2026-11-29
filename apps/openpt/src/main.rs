@@ -316,7 +316,7 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "windows")]
     graphics::configure(&mut options, eframe::wgpu::Backends::from_env(), eframe::wgpu::Dx12Compiler::from_env());
     openpt_ui_egui::i18n::follow_system_language();
-    eframe::run_native(
+    let result = eframe::run_native(
         "OpenPT",
         options,
         Box::new(move |cc| {
@@ -359,7 +359,17 @@ fn main() -> eframe::Result {
                 menu,
             )))
         }),
-    )
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Err(e) = &result {
+            log::error!("{e}");
+        }
+        log::info!("exit");
+        openpt_vst3_host::exit_skipping_unload(if result.is_ok() { 0 } else { 1 })
+    }
+    #[cfg(target_arch = "wasm32")]
+    result
 }
 
 fn sane_window_size([w, h]: [f32; 2]) -> [f32; 2] {

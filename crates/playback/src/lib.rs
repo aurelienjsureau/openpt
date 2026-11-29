@@ -1147,6 +1147,17 @@ impl Player {
         ids.iter().filter_map(|id| Some((id.clone(), e.param_value(id)?))).collect()
     }
 
+    pub fn held_params(&self) -> Vec<(TrackId, usize, String)> {
+        let mut side = self.side();
+        let mut out = Vec::new();
+        for (&(t, slot), e) in side.editors.iter_mut() {
+            if e.is_open() {
+                out.extend(e.held().into_iter().map(|id| (t, slot, id)));
+            }
+        }
+        out
+    }
+
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
         self.side().editors.contains_key(&(track, slot))
     }

@@ -1661,7 +1661,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 "Send {which} to {name}: {} dB\nClick for the send window · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
                 db_text(s.level_db)
             ));
-            level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
+            if level_resp.secondary_clicked() {
+                app.ui.send_window = Some((id, slot));
+            }
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
@@ -1724,7 +1726,21 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(route_name(app, &send.target)).color(t.counter_text));
+                let (dr, dresp) = ui.allocate_exact_size(vec2(140.0, 18.0), Sense::click());
+                dresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Send destination"));
+                ui.painter().rect_filled(dr, 2.0, t.counter_bg);
+                ui.painter().with_clip_rect(dr.shrink(2.0)).text(
+                    dr.center(),
+                    Align2::CENTER_CENTER,
+                    route_name(app, &send.target),
+                    regular(10.0),
+                    t.counter_text,
+                );
+                egui::Popup::menu(&dresp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.set_min_width(250.0);
+                    send_route_menu(app, ui, id, slot, Some(&send.target));
+                });
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.add_space(((ui.available_width() - 104.0) / 2.0).max(0.0));
@@ -1757,6 +1773,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         &format!("send:{}:{slot}", id.0),
                     );
                 }
+                ui.interact(fr, ui.id().with("send_fader"), Sense::click_and_drag()).context_menu(|ui| send_options_menu(app, ui, id, slot, &send));
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
                 let shown = db_text(send.level_db);
@@ -1775,40 +1792,6 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
     ui.set_min_width(230.0);
     ui.strong(format!("Send {} · {}", (b'A' + slot as u8) as char, route_name(app, &send.target)));
     crate::midi_learn::menu_items(app, ui, &openpt_model::LearnTarget::SendLevel { track: id, slot });
-    ui.separator();
-    let mut db = send.level_db.max(-60.0);
-    if ui.add(egui::Slider::new(&mut db, -60.0..=12.0).text("Level").suffix(" dB")).changed() {
-        let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
-    }
-    send_level_scale(ui, send.level_db);
-    ui.horizontal(|ui| {
-        for (label, delta) in [("−3", -3.0), ("−1", -1.0), ("+1", 1.0), ("+3", 3.0)] {
-            if ui.small_button(label).clicked() {
-                let db = (send.level_db.max(-60.0) + delta).clamp(-60.0, 12.0);
-                let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db}));
-            }
-        }
-        if ui.small_button(t!("0 dB")).clicked() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
-        }
-        if ui.small_button("−∞").clicked() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": -144.0}));
-        }
-    });
-    let mut pan = send.pan;
-    if ui.add(egui::Slider::new(&mut pan, -1.0..=1.0).text("Pan")).changed() {
-        let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "pan": pan}), &format!("send-pan:{}:{slot}", id.0));
-    }
-    ui.horizontal(|ui| {
-        let mut mute = send.mute;
-        if crate::widgets::checkbox(ui, &mut mute, "Mute").changed() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": mute}));
-        }
-        let mut pre = send.pre_fader;
-        if crate::widgets::checkbox(ui, &mut pre, "Pre-fader").changed() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "pre_fader": pre}));
-        }
-    });
     if let Route::Bus(bus) = send.target
         && let Some(aux) =
             app.engine.session().tracks.iter().find(|t| t.kind == TrackKind::Aux && t.mixer.input == Route::Bus(bus)).map(|t| (t.id, t.name.clone()))
@@ -1908,28 +1891,6 @@ fn parse_pan(text: &str) -> Option<f32> {
     let raw = number.trim().parse::<f32>().ok()? * sign;
     let value = if number.contains('.') && raw.abs() <= 1.0 { raw } else { raw / 100.0 };
     value.is_finite().then_some(value.clamp(-1.0, 1.0))
-}
-
-fn send_level_scale(ui: &mut Ui, db: f32) {
-    let t = Tokens::current();
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::hover());
-    let line_y = r.min.y + 4.0;
-    ui.painter().line_segment([pos2(r.min.x, line_y), pos2(r.max.x, line_y)], Stroke::new(1.0, t.border));
-    for (i, mark) in [-60.0f32, -24.0, -10.0, 0.0, 6.0, 12.0].into_iter().enumerate() {
-        let x = r.min.x + r.width() * openpt_model::fader_db_to_pos(mark);
-        ui.painter().line_segment([pos2(x, line_y - 3.0), pos2(x, line_y + 3.0)], Stroke::new(1.0, t.text_dim));
-        let align = if i == 0 {
-            Align2::LEFT_TOP
-        } else if i == 5 {
-            Align2::RIGHT_TOP
-        } else {
-            Align2::CENTER_TOP
-        };
-        let label = if mark > 0.0 { format!("+{mark:.0}") } else { format!("{mark:.0}") };
-        ui.painter().text(pos2(x, line_y + 5.0), align, label, regular(8.0), t.text_dim);
-    }
-    let x = r.min.x + r.width() * openpt_model::fader_db_to_pos(db);
-    ui.painter().line_segment([pos2(x, r.min.y), pos2(x, line_y + 3.0)], Stroke::new(2.0, t.counter_text));
 }
 
 fn send_route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, current: Option<&Route>) {

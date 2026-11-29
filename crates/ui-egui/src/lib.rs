@@ -457,6 +457,8 @@ pub struct SoundApp {
     pub arrange_request: bool,
     touched: std::collections::HashSet<TrackId>,
     param_touch: std::collections::HashMap<(TrackId, String), (f32, std::time::Instant)>,
+    editor_touch: std::collections::HashMap<(TrackId, usize, String), std::time::Instant>,
+    editor_driven: std::collections::HashMap<(TrackId, usize, String), f32>,
     send_seen: std::collections::HashMap<(TrackId, usize), (f32, f32, bool)>,
     bypass_seen: std::collections::HashMap<(TrackId, usize), bool>,
     pub(crate) ruler_focus: Option<&'static str>,
@@ -557,6 +559,8 @@ impl SoundApp {
             arrange_request: false,
             touched: std::collections::HashSet::new(),
             param_touch: std::collections::HashMap::new(),
+            editor_touch: std::collections::HashMap::new(),
+            editor_driven: std::collections::HashMap::new(),
             send_seen: std::collections::HashMap::new(),
             bypass_seen: std::collections::HashMap::new(),
             ruler_focus: None,
@@ -845,6 +849,7 @@ impl SoundApp {
         if self.learn.last_param.as_ref().is_none_or(|(a, b, c)| (*a, *b, c.as_str()) != (t, slot, param)) {
             self.learn.last_param = Some((t, slot, param.to_string()));
         }
+        self.editor_touch.insert((t, slot, param.to_string()), std::time::Instant::now());
         use openpt_model::AutomationMode as M;
         let writing =
             self.engine.session().track(t).is_some_and(|tr| matches!(tr.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
@@ -888,6 +893,91 @@ impl SoundApp {
                 matches!(&l.param, openpt_model::AutoParam::Plugin { slot: s, param: p } if usize::from(*s) == slot && p == param)
                     && !l.points.is_empty()
             })
+    }
+
+    pub(crate) fn automate_param(&mut self, t: TrackId, slot: usize, param: &str) {
+        if slot >= 26 {
+            return;
+        }
+        if let Err(e) = self.run("mix.insert_automation", json!({"track": t.0, "slot": slot, "params": [param], "enable": true})) {
+            self.ui.status = e;
+            return;
+        }
+        let view = format!("plugin:{}:{param}", char::from(b'a' + slot as u8));
+        let _ = self.run("track.view", json!({"tracks": [t.0], "view": view}));
+    }
+
+    pub(crate) fn touching_param(&self, t: TrackId, slot: usize, param: &str) -> bool {
+        self.editor_touch.get(&(t, slot, param.to_string())).is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500))
+    }
+
+    pub(crate) fn automated_values(&self, t: TrackId, slot: usize) -> Vec<(String, f32)> {
+        use openpt_model::{AutoParam, BYPASS_PARAM};
+        let pos = self.engine.transport.position;
+        let Some(tr) = self.engine.session().track(t).filter(|tr| tr.mixer.automation_mode.reads()) else { return Vec::new() };
+        let Some(Some(ins)) = tr.mixer.inserts.get(slot) else { return Vec::new() };
+        let lanes = tr.automation.iter().filter_map(|l| match &l.param {
+            AutoParam::Plugin { slot: n, param } if usize::from(*n) == slot && param != BYPASS_PARAM && !l.points.is_empty() => Some((l, param)),
+            _ => None,
+        });
+        let mut out = Vec::new();
+        for (l, param) in lanes {
+            let Some(pi) = mix_window::plugin_info(&ins.plugin).and_then(|i| i.param(param)) else { continue };
+            if !self.touching_param(t, slot, param) {
+                out.push((param.clone(), openpt_mix::param_value_at(l, Some(pi), pos, pi.default)));
+            }
+        }
+        out
+    }
+
+    fn sync_automated_params(&mut self) {
+        use openpt_model::AutoParam;
+        let Some(p) = &self.player else { return };
+        let s = self.engine.session_arc();
+        let mut now = std::collections::HashMap::new();
+        for t in &s.tracks {
+            if let Some(AutoParam::Plugin { slot, param }) = AutoParam::parse(&t.view) {
+                let slot = usize::from(slot);
+                for (id, v) in p.editor_params(t.id, slot, &[param]) {
+                    now.insert((t.id.0, slot, id), v);
+                }
+            }
+        }
+        edit_window::set_params_now(now);
+        if !p.any_editor_open() {
+            self.editor_driven.clear();
+            return;
+        }
+        let slots: std::collections::BTreeSet<(TrackId, usize)> = s
+            .tracks
+            .iter()
+            .flat_map(|t| {
+                t.automation.iter().filter_map(|l| match &l.param {
+                    AutoParam::Plugin { slot, .. } if !l.points.is_empty() => Some((t.id, usize::from(*slot))),
+                    _ => None,
+                })
+            })
+            .collect();
+        let mut driven = std::collections::HashMap::new();
+        for (t, slot) in slots {
+            if !p.editor_open(t, slot) {
+                continue;
+            }
+            for (id, v) in self.automated_values(t, slot) {
+                let key = (t, slot, id);
+                if self.editor_driven.get(&key).is_none_or(|last| last.to_bits() != v.to_bits()) {
+                    p.editor_set_param(t, slot, &key.2, v);
+                }
+                driven.insert(key, v);
+            }
+        }
+        for (t, slot, id) in self.editor_driven.keys().filter(|k| !driven.contains_key(*k)) {
+            let base = s.track(*t).and_then(|tr| tr.mixer.inserts.get(*slot)?.as_ref()?.params.get(id).copied());
+            if let Some(v) = base.filter(|_| !self.touching_param(*t, *slot, id) && p.editor_open(*t, *slot)) {
+                p.editor_set_param(*t, *slot, id, v);
+            }
+        }
+        self.editor_driven = driven;
     }
 
     fn touch_moved_sends(&mut self, may_write: bool) {
@@ -934,19 +1024,46 @@ impl SoundApp {
         self.bypass_seen = bypass_seen;
     }
 
+    fn is_automation_echo(&self, key: &(TrackId, usize, String), value: f32) -> bool {
+        let Some(sent) = self.editor_driven.get(key) else { return false };
+        let ins = self.engine.session().track(key.0).and_then(|t| t.mixer.inserts.get(key.1)?.as_ref());
+        let Some(pi) = ins.and_then(|i| mix_window::plugin_info(&i.plugin)).and_then(|i| i.param(&key.2)) else { return false };
+        (pi.to_normalized(*sent) - pi.to_normalized(value)).abs() < 0.002
+    }
+
     fn apply_editor_edits(&mut self) {
         let Some(p) = &self.player else { return };
         if p.any_editor_open() {
             openpt_vst3_host::pump_editor_timers();
         }
+        let held = p.held_params();
         for (t, slot, param, value) in p.idle() {
             if slot == openpt_mix::INSTRUMENT_SLOT {
                 continue;
             }
+            let key = (t, slot, param);
+            if !held.contains(&key) && self.is_automation_echo(&key, value) {
+                continue;
+            }
+            let param = key.2;
             let key = format!("param:{}:{slot}:{param}", t.0);
             let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
             self.touch_param(t, slot, &param, value);
         }
+        let now = std::time::Instant::now();
+        for (t, slot, param) in held {
+            if slot >= 26 {
+                continue;
+            }
+            let lane = format!("plugin:{}:{param}", char::from(b'a' + slot as u8));
+            if let Some(touch) = self.param_touch.get_mut(&(t, lane)) {
+                touch.1 = now;
+            }
+            if let Some(at) = self.editor_touch.get_mut(&(t, slot, param)) {
+                *at = now;
+            }
+        }
+        self.editor_touch.retain(|_, at| at.elapsed().as_secs() < 2);
     }
 
     fn cached_presets(&mut self, plugin: &str) -> Vec<String> {
@@ -960,7 +1077,16 @@ impl SoundApp {
         names
     }
 
-    fn sync_editor_headers(&mut self) {
+    fn automated_params(&self, t: TrackId, slot: usize, info: &openpt_dsp::PluginInfo) -> Vec<&'static openpt_dsp::ParamInfo> {
+        info.params.iter().filter(|p| self.automation_enabled(t, slot, p.id)).collect()
+    }
+
+    pub(crate) fn last_touched(&self, t: TrackId, slot: usize, info: &openpt_dsp::PluginInfo) -> Option<&'static openpt_dsp::ParamInfo> {
+        let (lt, ls, id) = self.learn.last_param.as_ref()?;
+        if (*lt, *ls) == (t, slot) { info.param(id) } else { None }
+    }
+
+    fn sync_editor_headers(&mut self, ctx: &egui::Context) {
         if !self.player.as_ref().is_some_and(Player::any_editor_open) {
             return;
         }
@@ -987,7 +1113,8 @@ impl SoundApp {
                 key: ins.key.and_then(|k| busses.iter().position(|(id, _)| *id == k.0)),
                 key_on: ins.key_on,
                 key_listen: ins.key_listen,
-                params: info.params.iter().map(|p| p.name.to_string()).collect(),
+                automated: self.automated_params(tid, slot, info).into_iter().map(|p| p.name.to_string()).collect(),
+                last_touched: self.last_touched(tid, slot, info).map(|p| p.name.to_string()),
             };
             let Some(p) = &self.player else { return };
             p.set_editor_header(tid, slot, &header);
@@ -1034,12 +1161,17 @@ impl SoundApp {
                 A::ExternalKey => {
                     let _ = self.run("mix.insert_key", json!({"track": tid.0, "slot": slot, "on": !ins.key_on}));
                 }
-                A::Automate(i) => {
-                    if let Some(p) = info.params.get(i) {
-                        let view = format!("plugin:{}:{}", char::from(b'a'.saturating_add(slot as u8)), p.id);
-                        let _ = self.run("track.view", json!({"tracks": [tid.0], "view": view}));
+                A::ShowLane(i) => {
+                    if let Some(p) = self.automated_params(tid, slot, info).get(i) {
+                        self.automate_param(tid, slot, p.id);
                     }
                 }
+                A::AutomateLast => {
+                    if let Some(p) = self.last_touched(tid, slot, info) {
+                        self.automate_param(tid, slot, p.id);
+                    }
+                }
+                A::AutomationSetup => plugin_ui::open_automation_dialog(ctx, tid, slot),
                 A::KeyListen => {
                     let _ = self.run("mix.insert_key", json!({"track": tid.0, "slot": slot, "listen": !ins.key_listen}));
                 }
@@ -1693,7 +1825,7 @@ impl SoundApp {
         if let Some(m) = press {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("press_modifiers"), m));
         }
-        self.sync_editor_headers();
+        self.sync_editor_headers(ctx);
         bounce::step(self, ctx);
         bounce::step_realtime(self, ctx);
         bounce::step_live_commit(self, ctx);
@@ -1714,6 +1846,7 @@ impl SoundApp {
         self.watch_input();
         self.log_late_blocks();
         self.handle_transport(dt);
+        self.sync_automated_params();
         if self.engine.revision != self.last_rev {
             self.last_rev = self.engine.revision;
             if let Some(p) = &self.player {
@@ -2083,6 +2216,37 @@ mod tests {
         assert_eq!(lane.value_at(6 * q, 0.0), -30.0);
         assert_eq!(values(8 * q, 9 * q), [fader; 2]);
         assert_eq!(lane.value_at(10 * q, 0.0), -30.0);
+    }
+
+    #[test]
+    fn a_panel_follows_its_automation_until_it_is_touched() {
+        use openpt_model::{AutoParam, AutomationMode};
+        let mut app = SoundApp::new(openpt_engine::demo::demo_engine(), None, Services::default());
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        let param = AutoParam::Plugin { slot: 0, param: "input_gain".into() };
+        let tr = app.engine.session_mut().track_mut(kick).unwrap();
+        tr.mixer.automation_mode = AutomationMode::Read;
+        tr.lane_mut(&param).set_point(0, -6.0);
+        tr.lane_mut(&param).set_point(1000, 6.0);
+        app.engine.transport.position = 500;
+        let v = app.automated_values(kick, 0);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].1.abs() < 0.01, "{v:?}");
+        app.touch_param(kick, 0, "input_gain", 3.0);
+        assert!(app.automated_values(kick, 0).is_empty(), "a control being moved by hand is left alone");
+        app.editor_touch.clear();
+        app.engine.session_mut().track_mut(kick).unwrap().mixer.automation_mode = AutomationMode::Off;
+        assert!(app.automated_values(kick, 0).is_empty());
+    }
+
+    #[test]
+    fn automating_a_parameter_enables_it_and_shows_its_lane() {
+        let mut app = SoundApp::new(openpt_engine::demo::demo_engine(), None, Services::default());
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        app.automate_param(kick, 0, "input_gain");
+        let tr = app.engine.session().track(kick).unwrap();
+        assert_eq!(tr.view, "plugin:a:input_gain");
+        assert!(app.automation_enabled(kick, 0, "input_gain"));
     }
 
     #[test]

@@ -194,6 +194,10 @@ impl PluginEditor for MultiEditor {
         self.others.iter_mut().for_each(|e| e.set_param(id, value));
     }
 
+    fn held(&mut self) -> Vec<String> {
+        self.first.held()
+    }
+
     fn set_header(&mut self, header: &openpt_dsp::EditorHeader) {
         self.first.set_header(header);
     }

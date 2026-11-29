@@ -556,6 +556,11 @@ impl PluginEditor for Vst3Editor {
         }
     }
 
+    fn held(&mut self) -> Vec<String> {
+        let held = self.host.held();
+        self.info.params.iter().zip(&self.ids).filter(|(_, id)| held.contains(id)).map(|(p, _)| p.id.to_string()).collect()
+    }
+
     fn set_header(&mut self, header: &openpt_dsp::EditorHeader) {
         self.link.set_header(header);
     }

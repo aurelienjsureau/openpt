@@ -53,6 +53,7 @@ pub enum Unit {
 pub enum Taper {
     Linear,
     Log,
+    Curve(&'static [f32]),
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -85,6 +86,12 @@ impl ParamInfo {
         }
         match self.taper {
             Taper::Log if self.min > 0.0 => ((v / self.min).ln() / (self.max / self.min).ln()).clamp(0.0, 1.0),
+            Taper::Curve(c) if c.len() > 1 => {
+                let hi = c.partition_point(|x| *x < v).clamp(1, c.len() - 1);
+                let (a, b) = (c.get(hi - 1).copied().unwrap_or(self.min), c.get(hi).copied().unwrap_or(self.max));
+                let f = if b > a { (v - a) / (b - a) } else { 0.0 };
+                (((hi - 1) as f32 + f) / (c.len() - 1) as f32).clamp(0.0, 1.0)
+            }
             _ => ((v - self.min) / span).clamp(0.0, 1.0),
         }
     }
@@ -93,9 +100,19 @@ impl ParamInfo {
         let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
         let v = match self.taper {
             Taper::Log if self.min > 0.0 => self.min * (self.max / self.min).powf(t),
+            Taper::Curve(c) if c.len() > 1 => {
+                let x = t * (c.len() - 1) as f32;
+                let i = (x as usize).min(c.len() - 2);
+                let (a, b) = (c.get(i).copied().unwrap_or(self.min), c.get(i + 1).copied().unwrap_or(self.max));
+                a + (b - a) * (x - i as f32)
+            }
             _ => self.min + (self.max - self.min) * t,
         };
         self.clamp(v)
+    }
+
+    pub fn is_stepped(&self) -> bool {
+        matches!(self.unit, Unit::Toggle | Unit::Choice)
     }
 
     pub fn format(&self, value: f32) -> String {
@@ -262,6 +279,9 @@ pub trait PluginEditor: Send {
     fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
         None
     }
+    fn held(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -276,7 +296,8 @@ pub struct EditorHeader {
     pub key: Option<usize>,
     pub key_on: bool,
     pub key_listen: bool,
-    pub params: Vec<String>,
+    pub automated: Vec<String>,
+    pub last_touched: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -289,7 +310,9 @@ pub enum HeaderAction {
     Key(Option<usize>),
     ExternalKey,
     KeyListen,
-    Automate(usize),
+    ShowLane(usize),
+    AutomateLast,
+    AutomationSetup,
 }
 
 pub trait PluginStateReader: Send {

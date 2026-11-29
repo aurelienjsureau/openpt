@@ -495,11 +495,14 @@ pub(crate) fn hex(cid: &[u8; 16]) -> String {
     cid.iter().map(|b| format!("{b:02X}")).collect()
 }
 
+const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(crate) struct HostContext {
     pub latency_changed: AtomicBool,
     pub restart_requested: AtomicBool,
     pub values_changed: AtomicBool,
     pub edits: Mutex<Vec<(u32, f64)>>,
+    held: Mutex<Vec<(u32, std::time::Instant)>>,
 }
 
 impl Default for HostContext {
@@ -509,11 +512,31 @@ impl Default for HostContext {
             restart_requested: AtomicBool::new(false),
             values_changed: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            held: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl HostContext {
+    pub fn held(&self) -> Vec<u32> {
+        let mut h = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        h.retain(|(_, at)| at.elapsed() < HELD_FOR);
+        h.iter().map(|(id, _)| *id).collect()
+    }
+
+    fn hold(&self, id: u32, start: bool) {
+        let mut h = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(x) = h.iter_mut().find(|(i, _)| *i == id) {
+            x.1 = std::time::Instant::now();
+        } else if start && h.len() < EDIT_CAP {
+            h.push((id, std::time::Instant::now()));
+        }
+    }
+
+    fn release(&self, id: u32) {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).retain(|(i, _)| *i != id);
+    }
+
     pub fn take_edits(&self) -> Vec<(u32, f64)> {
         let mut e = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
         let out = e.clone();
@@ -731,11 +754,13 @@ impl sv::IMessageTrait for HostMessage {
 }
 
 impl IComponentHandlerTrait for HostContext {
-    unsafe fn beginEdit(&self, _id: sv::ParamID) -> sb::tresult {
+    unsafe fn beginEdit(&self, id: sv::ParamID) -> sb::tresult {
+        self.hold(id, true);
         sb::kResultOk
     }
     unsafe fn performEdit(&self, id: sv::ParamID, value: sv::ParamValue) -> sb::tresult {
         if value.is_finite() {
+            self.hold(id, false);
             let mut e = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
             let v = value.clamp(0.0, 1.0);
             if let Some(x) = e.iter_mut().find(|(i, _)| *i == id) {
@@ -748,7 +773,8 @@ impl IComponentHandlerTrait for HostContext {
         }
         sb::kResultOk
     }
-    unsafe fn endEdit(&self, _id: sv::ParamID) -> sb::tresult {
+    unsafe fn endEdit(&self, id: sv::ParamID) -> sb::tresult {
+        self.release(id);
         sb::kResultOk
     }
     unsafe fn restartComponent(&self, flags: sb::int32) -> sb::tresult {
@@ -2448,7 +2474,7 @@ mod window {
                 }
                 Item::Auto => {
                     fill(hdc, r, rgb(70, 72, 76));
-                    text(hdc, "Auto", r, if h.params.is_empty() { rgb(110, 112, 116) } else { bright }, DT_CENTER);
+                    text(hdc, "Auto", r, bright, DT_CENTER);
                 }
                 Item::Bypass => {
                     fill(hdc, r, if h.bypass { rgb(40, 110, 200) } else { rgb(70, 72, 76) });
@@ -2545,10 +2571,20 @@ mod window {
             Item::ExtKey => h.key.is_some().then_some(HeaderAction::ExternalKey),
             Item::Listen => h.key_on.then_some(HeaderAction::KeyListen),
             Item::Auto => {
-                let e: Vec<(usize, String, bool)> = h.params.iter().enumerate().map(|(i, n)| (i + 10, n.clone(), false)).collect();
+                let mut e: Vec<(usize, String, bool)> = Vec::new();
+                if let Some(last) = &h.last_touched {
+                    e.push((1, format!("Automate Last Touched: {last}"), h.automated.contains(last)));
+                }
+                e.push((2, "Choose Parameters...".to_string(), false));
+                if !h.automated.is_empty() {
+                    e.push((0, String::new(), false));
+                }
+                e.extend(h.automated.iter().enumerate().map(|(i, n)| (i + 10, format!("Show Lane: {n}"), false)));
                 match popup(hwnd, &r, &e) {
                     0 => None,
-                    n => Some(HeaderAction::Automate(n - 10)),
+                    1 => Some(HeaderAction::AutomateLast),
+                    2 => Some(HeaderAction::AutomationSetup),
+                    n => Some(HeaderAction::ShowLane(n - 10)),
                 }
             }
             Item::Bypass => Some(HeaderAction::Bypass),
