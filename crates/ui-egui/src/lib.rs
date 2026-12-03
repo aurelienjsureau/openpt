@@ -477,6 +477,7 @@ pub struct SoundApp {
     pub(crate) live_commit: Option<bounce::LiveCommit>,
     pub(crate) ara_selection: Option<Vec<openpt_model::ClipId>>,
     pub(crate) plugin_load: Option<openpt_playback::LoadProgress>,
+    pub(crate) track_drag: Option<TrackId>,
     #[cfg(test)]
     _palette_lock: theme::TestPaletteGuard,
 }
@@ -579,6 +580,7 @@ impl SoundApp {
             live_commit: None,
             ara_selection: None,
             plugin_load: None,
+            track_drag: None,
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
         }

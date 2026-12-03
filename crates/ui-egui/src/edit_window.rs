@@ -307,6 +307,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
             track_row(app, &mut child, TrackId(id), row, tl, &cols);
         }
     }
+    track_drag(app, ui, full, tl);
     let empty = Rect::from_min_max(pos2(full.min.x, y.max(tl.min.y)), tl.max);
     if empty.height() > 4.0 {
         let resp = ui.interact(empty, ui.id().with("empty"), Sense::click());
@@ -988,6 +989,54 @@ fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
     });
 }
 
+fn track_drag(app: &mut SoundApp, ui: &mut Ui, full: Rect, tl: Rect) {
+    let Some(id) = app.track_drag else { return };
+    let (down, released, escape) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.key_pressed(egui::Key::Escape)));
+    let Some(p) = ui.ctx().pointer_latest_pos() else { return };
+    if escape {
+        app.track_drag = None;
+        return;
+    }
+    if down {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let edge = 10.0;
+        let push = if p.y < tl.min.y + edge {
+            p.y - (tl.min.y + edge)
+        } else if p.y > tl.max.y - edge {
+            p.y - (tl.max.y - edge)
+        } else {
+            0.0
+        };
+        if push != 0.0 {
+            app.edit_layout.scroll_by((push * 0.5).clamp(-40.0, 40.0), tl.height());
+            ui.ctx().request_repaint();
+        }
+        let line_y = app
+            .edit_layout
+            .rows
+            .iter()
+            .map(|(_, r)| r[1])
+            .chain(app.edit_layout.rows.last().map(|(_, r)| r[3]))
+            .min_by_key(|y| ((y - p.y.clamp(tl.min.y, tl.max.y)).abs() * 10.0) as i64)
+            .unwrap_or(p.y)
+            .clamp(tl.min.y, tl.max.y);
+        ui.ctx()
+            .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("reorder")))
+            .line_segment([pos2(full.min.x, line_y), pos2(tl.max.x, line_y)], Stroke::new(3.0, Tokens::current().accent));
+        return;
+    }
+    app.track_drag = None;
+    if !released {
+        return;
+    }
+    let y = p.y.clamp(tl.min.y, tl.max.y);
+    let rows = app.edit_layout.rows.clone();
+    let target_row = rows.iter().position(|(_, r)| y < (r[1] + r[3]) * 0.5).unwrap_or(rows.len());
+    let s = app.engine.session();
+    let gap = rows.get(target_row).and_then(|(tid, _)| s.track_index(TrackId(*tid))).unwrap_or(s.tracks.len());
+    move_tracks_to(app, id, gap);
+}
+
 fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, cols: &[Column]) {
     let _prof = crate::prof::scope("track_row");
     let t = Tokens::current();
@@ -1220,44 +1269,8 @@ fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, sele
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
     nresp.context_menu(|ui| track_context_menu(app, ui, id));
-    if nresp.dragged()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
-    {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        let [_, top, _, bottom] = app.edit_layout.timeline;
-        let edge = 10.0;
-        let origin = ui.input(|i| i.pointer.press_origin()).map_or(p.y, |o| o.y);
-        let push = if p.y < top + edge && origin >= top + edge {
-            p.y - (top + edge)
-        } else if p.y > bottom - edge && origin <= bottom - edge {
-            p.y - (bottom - edge)
-        } else {
-            0.0
-        };
-        if push != 0.0 {
-            app.edit_layout.scroll_by((push * 0.5).clamp(-40.0, 40.0), bottom - top);
-            ui.ctx().request_repaint();
-        }
-        let line_y = app
-            .edit_layout
-            .rows
-            .iter()
-            .map(|(_, r)| r[1])
-            .chain(app.edit_layout.rows.last().map(|(_, r)| r[3]))
-            .min_by_key(|y| ((y - p.y).abs() * 10.0) as i64)
-            .unwrap_or(p.y);
-        ui.ctx()
-            .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("reorder")))
-            .line_segment([pos2(head.min.x, line_y), pos2(head.max.x + 600.0, line_y)], Stroke::new(3.0, Tokens::current().accent));
-    }
-    if nresp.drag_stopped()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
-    {
-        let rows = app.edit_layout.rows.clone();
-        let target_row = rows.iter().position(|(_, r)| p.y < (r[1] + r[3]) * 0.5).unwrap_or(rows.len());
-        let s = app.engine.session();
-        let gap = rows.get(target_row).and_then(|(tid, _)| s.track_index(TrackId(*tid))).unwrap_or(s.tracks.len());
-        move_tracks_to(app, id, gap);
+    if nresp.drag_started() {
+        app.track_drag = Some(id);
     }
     let pl_r = at(114.0, 1.0, 11.0, 14.5);
     let presp = ui.interact(pl_r, ui.id().with(("pl", id.0)), Sense::click());
