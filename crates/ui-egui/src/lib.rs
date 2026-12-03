@@ -130,6 +130,8 @@ pub struct UiState {
     pub ui_scale: f32,
     #[serde(skip)]
     pub show_dashboard: bool,
+    #[serde(skip)]
+    pub show_audio_welcome: bool,
     pub dashboard_at_startup: bool,
     pub dashboard_tab_recent: bool,
     pub session_dir: String,
@@ -218,6 +220,7 @@ impl Default for UiState {
             window_maximized: true,
             ui_scale: 1.0,
             show_dashboard: false,
+            show_audio_welcome: false,
             dashboard_at_startup: true,
             dashboard_tab_recent: false,
             session_dir: String::new(),
@@ -656,7 +659,12 @@ impl SoundApp {
     }
 
     pub(crate) fn modal_open(&self) -> bool {
-        self.dialogs.open.is_some() || self.ui.show_dashboard || self.ui.show_preferences || self.import_job.is_some() || self.plugin_load.is_some()
+        self.dialogs.open.is_some()
+            || self.ui.show_dashboard
+            || self.ui.show_audio_welcome
+            || self.ui.show_preferences
+            || self.import_job.is_some()
+            || self.plugin_load.is_some()
     }
 
     pub fn position(&self) -> Samples {
@@ -1855,6 +1863,7 @@ impl SoundApp {
         }
         self.plugin_load = self.player.as_ref().and_then(|p| p.pump_session(std::time::Duration::from_millis(40)));
         progress::plugin_load(self, ctx);
+        progress::plugin_scan(ctx);
         self.autosave_changes();
         self.write_automation(ctx);
         self.autosave();
@@ -1950,6 +1959,7 @@ impl SoundApp {
         edit_window::io_mini_fader(self, &ctx);
         import_jobs::show(self, &ctx);
         dashboard::show(self, &ctx);
+        windows::audio_welcome(self, &ctx);
         preferences::show(self, &ctx);
         peripherals::window(self, &ctx);
         midi_learn::popup(self, &ctx);

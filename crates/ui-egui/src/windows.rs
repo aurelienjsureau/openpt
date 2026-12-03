@@ -606,6 +606,41 @@ fn number_combo(ui: &mut egui::Ui, id: &str, value: &mut Option<u32>, options: &
     });
 }
 
+fn audio_fields(ui: &mut egui::Ui, id: &str, draft: &mut AudioConfig, systems: &[AudioSystem]) {
+    egui::Grid::new(id).num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+        ui.label(t!("Audio system"));
+        let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
+        let shown = draft.system.clone().unwrap_or_else(|| format!("Default ({def})"));
+        egui::ComboBox::from_id_salt((id, "system")).width(300.0).selected_text(shown).show_ui(ui, |ui| {
+            let before = draft.system.clone();
+            ui.selectable_value(&mut draft.system, None, format!("Default ({def})"));
+            for s in systems.iter() {
+                ui.selectable_value(&mut draft.system, Some(s.name.clone()), &s.name);
+            }
+            if draft.system != before {
+                draft.output = None;
+                draft.input = None;
+            }
+        });
+        ui.end_row();
+        let sys = chosen_system(systems, draft);
+        ui.label(t!("Output device"));
+        device_combo(ui, &format!("{id}-out"), &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
+        ui.end_row();
+        ui.label(t!("Input device"));
+        device_combo(ui, &format!("{id}-in"), &mut draft.input, sys.map_or(&[][..], |s| &s.inputs));
+        ui.end_row();
+        let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
+        ui.label(t!("Sample rate"));
+        number_combo(ui, &format!("{id}-rate"), &mut draft.sample_rate, out.map_or(&[][..], |d| &d.sample_rates), "Hz");
+        ui.end_row();
+        ui.label(t!("Buffer size"));
+        let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| openpt_playback::devices::STANDARD_BUFFERS.to_vec());
+        number_combo(ui, &format!("{id}-buffer"), &mut draft.buffer_size, &buffers, "samples");
+        ui.end_row();
+    });
+}
+
 pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_playback_engine;
     if !open {
@@ -618,38 +653,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     let systems = audio_systems(ctx, false);
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
-        egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-            ui.label(t!("Audio system"));
-            let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
-            let shown = draft.system.clone().unwrap_or_else(|| format!("Default ({def})"));
-            egui::ComboBox::from_id_salt("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
-                let before = draft.system.clone();
-                ui.selectable_value(&mut draft.system, None, format!("Default ({def})"));
-                for s in systems.iter() {
-                    ui.selectable_value(&mut draft.system, Some(s.name.clone()), &s.name);
-                }
-                if draft.system != before {
-                    draft.output = None;
-                    draft.input = None;
-                }
-            });
-            ui.end_row();
-            let sys = chosen_system(&systems, &draft);
-            ui.label(t!("Output device"));
-            device_combo(ui, "pe-out", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
-            ui.end_row();
-            ui.label(t!("Input device"));
-            device_combo(ui, "pe-in", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs));
-            ui.end_row();
-            let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
-            ui.label(t!("Sample rate"));
-            number_combo(ui, "pe-rate", &mut draft.sample_rate, out.map_or(&[][..], |d| &d.sample_rates), "Hz");
-            ui.end_row();
-            ui.label(t!("Buffer size"));
-            let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| openpt_playback::devices::STANDARD_BUFFERS.to_vec());
-            number_combo(ui, "pe-buffer", &mut draft.buffer_size, &buffers, "samples");
-            ui.end_row();
-        });
+        audio_fields(ui, "pe", &mut draft, &systems);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button(t!("Refresh devices")).clicked() {
@@ -716,6 +720,86 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         });
     }
     app.ui.show_playback_engine = open;
+}
+
+pub fn audio_welcome(app: &mut SoundApp, ctx: &egui::Context) {
+    if !app.ui.show_audio_welcome {
+        return;
+    }
+    let draft_id = egui::Id::new("audio_welcome_draft");
+    let mut draft = ctx.data(|d| d.get_temp::<AudioConfig>(draft_id)).unwrap_or_else(|| app.ui.audio.clone());
+    let systems = audio_systems(ctx, false);
+    let mut refresh = false;
+    let mut done = false;
+    let mut apply = false;
+    egui::Modal::new(egui::Id::new("audio_welcome")).show(ctx, |ui| {
+        let t = Tokens::current();
+        ui.set_width(460.0);
+        ui.label(egui::RichText::new(t!("Choose your audio interface")).font(bold(15.0)));
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(t!("OpenPT plays and records through this device. You can change it later in Setup ▸ Playback Engine."))
+                .color(t.text_dim),
+        );
+        ui.add_space(8.0);
+        audio_fields(ui, "welcome", &mut draft, &systems);
+        let asio_listed = systems.iter().any(|s| s.name.eq_ignore_ascii_case("ASIO"));
+        let asio_chosen = chosen_system(&systems, &draft).is_some_and(|s| s.name.eq_ignore_ascii_case("ASIO"));
+        if asio_listed && !asio_chosen {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(t!("If your interface has an ASIO driver, choose ASIO: it gives the lowest latency.")).small().color(t.text_dim),
+            );
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(t!("Output")).color(t.text_dim));
+            ui.label(app.player.as_ref().map_or_else(
+                || t!("none").to_string(),
+                |p| {
+                    if p.silent {
+                        t!("no device (silent clock)").to_string()
+                    } else {
+                        format!("{} · {} Hz · {} ch", p.device_name, p.device_rate, p.device_channels)
+                    }
+                },
+            ));
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button(t!("Refresh devices")).clicked() {
+                refresh = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(egui::RichText::new(t!("Use this device")).font(bold(12.5)))).clicked() {
+                    apply = draft != app.ui.audio;
+                    done = true;
+                }
+                if draft != app.ui.audio && ui.button(t!("Try it")).on_hover_text(t!("Reopen the audio devices with these settings")).clicked() {
+                    apply = true;
+                }
+                if ui.button(t!("Later")).clicked() {
+                    done = true;
+                }
+            });
+        });
+    });
+    if refresh {
+        audio_systems(ctx, true);
+    }
+    if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
+        app.ui.status = e;
+        done = false;
+    }
+    if done {
+        app.ui.show_audio_welcome = false;
+        ctx.data_mut(|d| {
+            d.remove_temp::<AudioConfig>(draft_id);
+            d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::new("audio_systems"));
+        });
+    } else {
+        ctx.data_mut(|d| d.insert_temp(draft_id, draft));
+    }
 }
 
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {

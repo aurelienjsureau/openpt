@@ -287,6 +287,7 @@ fn main() -> eframe::Result {
         }
     }
 
+    let first_run = prefs_enabled() && prefs_path().is_some_and(|p| !p.exists());
     let prefs = load_prefs().unwrap_or_default();
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -341,6 +342,7 @@ fn main() -> eframe::Result {
             }
             open_paths(&mut app, &files);
             app.ui.show_dashboard = files.is_empty() && !demo && app.ui.dashboard_at_startup;
+            app.ui.show_audio_welcome = first_run && !no_audio;
             #[cfg(target_os = "macos")]
             let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx) {
                 Ok(m) => {

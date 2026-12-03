@@ -253,6 +253,9 @@ mod api {
     pub fn scan_progress() -> (usize, usize) {
         crate::isolated::progress()
     }
+    pub fn scan_current() -> Option<String> {
+        crate::isolated::current()
+    }
     pub fn scan() -> Vec<Vst3Descriptor> {
         registry::scan()
     }
@@ -294,6 +297,9 @@ mod api {
     }
     pub fn scan_progress() -> (usize, usize) {
         (0, 0)
+    }
+    pub fn scan_current() -> Option<String> {
+        None
     }
     pub fn scan() -> Vec<Vst3Descriptor> {
         Vec::new()
@@ -350,6 +356,10 @@ pub fn scan_in_background() -> bool {
 
 pub fn scan_progress() -> (usize, usize) {
     api::scan_progress()
+}
+
+pub fn scan_current() -> Option<String> {
+    api::scan_current()
 }
 
 pub fn shutdown() {

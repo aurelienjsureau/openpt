@@ -113,7 +113,7 @@ pub fn open(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
-    if !app.ui.show_dashboard {
+    if !app.ui.show_dashboard || app.ui.show_audio_welcome {
         return;
     }
     let mut d = ctx.data(|d| d.get_temp::<Draft>(draft_id())).unwrap_or_else(|| Draft {

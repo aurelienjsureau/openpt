@@ -1164,3 +1164,10 @@ Automate	Automatiser
 Automate Last Touched	Automatiser le dernier réglage touché
 Last touched	Dernier réglage touché
 Choose Parameters...	Choisir les paramètres...
+Scanning plug-ins	Analyse des plug-ins
+Choose your audio interface	Choisissez votre interface audio
+OpenPT plays and records through this device. You can change it later in Setup ▸ Playback Engine.	OpenPT lit et enregistre par ce périphérique. Vous pourrez le changer plus tard dans Configuration ▸ Moteur de lecture.
+If your interface has an ASIO driver, choose ASIO: it gives the lowest latency.	Si votre interface a un pilote ASIO, choisissez ASIO : c'est la latence la plus basse.
+Use this device	Utiliser ce périphérique
+Try it	Essayer
+Later	Plus tard

@@ -21,9 +21,18 @@ pub struct Scanner {
 static SCANNER: OnceLock<Scanner> = OnceLock::new();
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
+static CURRENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn progress() -> (usize, usize) {
     (DONE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed))
+}
+
+pub fn current() -> Option<String> {
+    CURRENT.lock().unwrap_or_else(PoisonError::into_inner).first().cloned()
+}
+
+fn bundle_name(b: &Path) -> String {
+    b.file_stem().map_or_else(|| b.display().to_string(), |s| s.to_string_lossy().into_owned())
 }
 
 pub fn set_scanner(s: Scanner) -> bool {
@@ -264,7 +273,15 @@ pub(crate) fn scan(sc: &Scanner, bundles: &[PathBuf]) -> Vec<(PathBuf, Outcome)>
             s.spawn(|| {
                 while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if let (Some(b), Some(slot)) = (bundles.get(i), results.get(i)) {
+                        let name = bundle_name(b);
+                        CURRENT.lock().unwrap_or_else(PoisonError::into_inner).push(name.clone());
                         let o = run_child(sc, b);
+                        {
+                            let mut cur = CURRENT.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Some(at) = cur.iter().position(|n| *n == name) {
+                                cur.remove(at);
+                            }
+                        }
                         if let Outcome::Failed(why) = &o {
                             log::warn!("VST3 {}: {why}; skipped until it changes or you rescan", b.display());
                         }
