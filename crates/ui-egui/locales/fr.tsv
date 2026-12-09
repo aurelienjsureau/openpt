@@ -470,6 +470,7 @@ Main Output Format	Format de la sortie principale
 Main output	Sortie principale
 Main output:	Sortie principale :
 Make Inactive	Rendre inactive
+Make Active	Rendre active
 Marker Controls	Commandes des marqueurs
 Marker Displays	Affichages des marqueurs
 Marker Target Follows First Selected Track	La cible des marqueurs suit la première piste sélectionnée
@@ -1171,3 +1172,8 @@ If your interface has an ASIO driver, choose ASIO: it gives the lowest latency.	
 Use this device	Utiliser ce périphérique
 Try it	Essayer
 Later	Plus tard
+Zoom in	Zoom avant
+Zoom out	Zoom arrière
+Fit	Tout
+Show the whole clip	Afficher tout le clip
+Click to clear the clip indicator	Cliquer pour effacer le témoin de saturation

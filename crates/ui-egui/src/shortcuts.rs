@@ -68,13 +68,40 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             .iter()
             .filter_map(|e| match e {
                 egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+                egui::Event::Copy => Some((Key::C, i.modifiers)),
+                egui::Event::Cut => Some((Key::X, i.modifiers)),
+                egui::Event::Paste(_) => Some((Key::V, i.modifiers)),
                 _ => None,
             })
             .collect()
     });
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let held = ctx.input(|i| i.keys_down.clone());
+    let midi_open = app.ui.show_midi_editor && crate::midi_editor::target_clip(app).is_some();
+    let midi_notes = midi_open && !app.midi.selected.is_empty();
+    let midi_hover = midi_open
+        && ctx
+            .data(|d| d.get_temp::<(egui::Rect, f32, f32, f32, f32)>(egui::Id::new("openpt-midi-roll")))
+            .zip(ctx.pointer_latest_pos())
+            .is_some_and(|(r, p)| r.0.contains(p));
     for (key, mods) in events {
+        let plain_arrow = matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight) && !mods.alt && !mods.command && !mods.ctrl;
+        let editor_key = (matches!(key, Key::Delete | Key::Backspace) && mods.is_none() && midi_notes)
+            || (midi_hover && (plain_arrow || (key == Key::A && mods.command)));
+        if editor_key {
+            continue;
+        }
+        let smart = matches!(key, Key::F6 | Key::F7 | Key::F8)
+            && mods.is_none()
+            && (held.contains(&Key::F7) && (held.contains(&Key::F6) || held.contains(&Key::F8)));
+        if smart {
+            let _ = app.run("edit.tool", json!({"tool": "smart"}));
+            continue;
+        }
         dispatch(app, key, mods, mac);
+        if matches!(key, Key::C | Key::X) && mods.command {
+            ctx.copy_text("OpenPT".into());
+        }
     }
     ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
 }
@@ -346,6 +373,10 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         }
         Key::R if m.command && m.shift && !m.alt => {
             crate::menus::invoke_shortcut_dialog(app, "clip.rename");
+            true
+        }
+        Key::Minus if m.shift && m.ctrl && !m.alt => {
+            let _ = app.run("view.clip_gain_line", json!({}));
             true
         }
         Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && app.ui.window == MainWindow::Edit => {

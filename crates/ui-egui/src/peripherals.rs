@@ -32,7 +32,8 @@ impl Controller {
     fn width(&self) -> usize {
         match self.protocol() {
             Some(openpt_playback::surface::Protocol::Hui) => usize::from(self.channels.max(8) / 8 * 8),
-            _ => 8,
+            _ if self.input.to_ascii_lowercase().contains("x-touch one") => 1,
+            _ => usize::from(self.channels.clamp(1, 8)),
         }
     }
 }
@@ -227,7 +228,8 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
         let s = app.engine.session();
         let sel = s.edit.selected_tracks.clone();
         let mut out: Vec<Vec<u8>> = Vec::new();
-        for n in 0..8u8 {
+        let strip_count = live.cfg.width().min(8) as u8;
+        for n in 0..strip_count {
             let tr = track_at(n).and_then(|t| s.track(t));
             let mut set = |key: &'static str, value: String, msgs: Vec<Vec<u8>>| {
                 if live.sent.get(&(n, key)) != Some(&value) {
@@ -356,7 +358,8 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
                         port(ui, "pc_in", &mut c.input, &inputs);
                         port(ui, "pc_out", &mut c.output, &outputs);
                         egui::ComboBox::from_id_salt(("pc_ch", row)).width(50.0).selected_text(c.channels.to_string()).show_ui(ui, |ui| {
-                            for n in [8u8, 16, 24, 32] {
+                            let choices: &[u8] = if c.kind == "HUI" { &[8, 16, 24, 32] } else { &[1, 8] };
+                            for &n in choices {
                                 ui.selectable_value(&mut c.channels, n, n.to_string());
                             }
                         });
@@ -404,5 +407,20 @@ mod tests {
         let mut moved = t.clone();
         moved.insert(0, TrackId(99));
         assert_eq!(follow(8, 8, &moved, Some(t[8]), &[], &[]), 9);
+    }
+
+    #[test]
+    fn a_one_fader_surface_lands_on_the_clicked_track() {
+        let t = ids(20);
+        assert_eq!(follow(0, 1, &t, Some(t[0]), &[], &[t[11]]), 11);
+        assert_eq!(follow(11, 1, &t, Some(t[11]), &[t[11]], &[t[3]]), 3);
+    }
+
+    #[test]
+    fn an_x_touch_one_drives_a_single_strip() {
+        let c = super::Controller { kind: "Mackie Control".into(), input: "X-Touch One".into(), output: "X-Touch One".into(), channels: 8 };
+        assert_eq!(c.width(), 1);
+        let c = super::Controller { input: "MCU Pro".into(), ..c };
+        assert_eq!(c.width(), 8);
     }
 }

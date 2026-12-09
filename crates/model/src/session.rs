@@ -283,7 +283,7 @@ impl Default for EditState {
             timeline_selection: Range::default(),
             flags: [
                 "view.clip.name",
-                "view.clip.gain_line",
+                "view.clip.gain_info",
                 "waveform.peak",
                 "view.clip.overlap_shadows",
                 "view.marker.ruler_lines",

@@ -2,6 +2,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use crate::widgets::FitScreen;
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use openpt_dsp::scope::Scope;
 use openpt_dsp::{PluginInfo, Unit};
 use openpt_model::{Insert, TrackId};
 use serde_json::json;
@@ -60,10 +61,11 @@ pub fn header(
     }
 }
 
-pub fn panel(ui: &mut Ui, info: &PluginInfo, ins: &Insert, gr: f32, mut set: impl FnMut(&str, f32)) {
+pub fn panel(ui: &mut Ui, info: &PluginInfo, ins: &Insert, gr: f32, scope: Option<&Scope>, mut set: impl FnMut(&str, f32)) {
     match info.id {
         "eq_7band" => return eq7_panel(ui, info, ins, &mut set),
         "compressor" | "expander_gate" => return dynamics_panel(ui, info, ins, gr, &mut set),
+        "trim" => return trim_panel(ui, info, ins, scope, &mut set),
         id => {
             if let Some((sections, meter)) = sections_of(id) {
                 return sections_panel(ui, info, ins, gr, sections, meter, &mut set);
@@ -144,6 +146,178 @@ fn param_cell(ui: &mut Ui, cell: Rect, prm: &openpt_dsp::ParamInfo, ins: &Insert
     let rr = Rect::from_center_size(pos2(cell.center().x, cell.max.y - 14.0), vec2(cell.width() - 12.0, 15.0));
     ui.painter().rect_filled(rr, 2.0, READOUT_BG);
     ui.painter().text(rr.center(), Align2::CENTER_CENTER, prm.format(v), regular(10.0), Tokens::DARK.counter_text);
+}
+
+pub const TRIM_W: f32 = 430.0;
+const TRIM_METER: f32 = 50.0;
+
+fn trim_panel(ui: &mut Ui, info: &PluginInfo, ins: &Insert, scope: Option<&Scope>, set: &mut dyn FnMut(&str, f32)) {
+    let r = frame(ui, info, vec2(TRIM_W, 140.0));
+    trim_meter(ui, Rect::from_min_max(pos2(r.max.x - TRIM_METER + 14.0, r.min.y + 30.0), pos2(r.max.x - 12.0, r.max.y - 10.0)), scope);
+    let val = |id: &str| ins.params.get(id).copied().or_else(|| info.param(id).map(|p| p.default)).unwrap_or(0.0);
+
+    let inv = val("invert") >= 0.5;
+    let br = Rect::from_min_size(pos2(r.min.x + 12.0, r.min.y + 36.0), vec2(30.0, 22.0));
+    let bresp = ui.interact(br, ui.id().with("trim-invert"), Sense::click());
+    let p = ui.painter();
+    let fill = if inv {
+        Color32::from_rgb(40, 110, 200)
+    } else if bresp.hovered() {
+        Color32::from_rgb(70, 72, 76)
+    } else {
+        Color32::from_rgb(58, 60, 64)
+    };
+    p.rect(br, 3.0, fill, Stroke::new(1.0, PANEL_EDGE), StrokeKind::Inside);
+    p.text(br.center(), Align2::CENTER_CENTER, "Ø", bold(14.0), if inv { Color32::WHITE } else { LABEL });
+    p.text(pos2(br.max.x + 8.0, br.center().y), Align2::LEFT_CENTER, t!("Phase Invert"), regular(10.0), LABEL);
+    if bresp.on_hover_text(t!("Phase Invert")).clicked() {
+        set("invert", if inv { 0.0 } else { 1.0 });
+    }
+
+    let Some(prm) = info.param("gain") else { return };
+    let db = val("gain");
+    let row_y = br.max.y + 8.0 + 13.0;
+    p.text(pos2(r.min.x + 12.0, row_y), Align2::LEFT_CENTER, t!("Gain"), regular(11.0), LABEL);
+
+    let tb = Rect::from_min_size(pos2(r.min.x + 50.0, row_y - 10.0), vec2(66.0, 20.0));
+    let edit_id = ui.id().with("trim-gain-text");
+    let editing: Option<String> = ui.data(|d| d.get_temp(edit_id));
+    if let Some(mut text) = editing {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(tb));
+        let te = child
+            .add(egui::TextEdit::singleline(&mut text).font(regular(10.5)).desired_width(tb.width() - 8.0).horizontal_align(egui::Align::Center));
+        te.request_focus();
+        if child.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.data_mut(|d| d.remove::<String>(edit_id));
+        } else if te.lost_focus() {
+            let s = text.trim().trim_end_matches("dB").trim().to_lowercase();
+            let parsed = if s.contains("inf") { Some(prm.min) } else { s.replace(',', ".").parse::<f32>().ok() };
+            if let Some(v) = parsed {
+                set(prm.id, prm.clamp(v));
+            }
+            ui.data_mut(|d| d.remove::<String>(edit_id));
+        } else {
+            ui.data_mut(|d| d.insert_temp(edit_id, text));
+        }
+    } else {
+        let tresp = ui.interact(tb, ui.id().with("trim-gain-box"), Sense::click());
+        let p = ui.painter();
+        p.rect(tb, 2.0, READOUT_BG, Stroke::new(1.0, if tresp.hovered() { LABEL } else { PANEL_EDGE }), StrokeKind::Inside);
+        p.text(tb.center(), Align2::CENTER_CENTER, prm.format(db), regular(10.5), Tokens::DARK.counter_text);
+        if tresp.clicked() {
+            let s = if db <= -95.9 { "-inf".to_string() } else { format!("{db:.1}") };
+            ui.data_mut(|d| d.insert_temp(edit_id, s));
+        }
+    }
+
+    let sr = Rect::from_min_max(pos2(tb.max.x + 16.0, row_y - 10.0), pos2(r.max.x - TRIM_METER - 10.0, row_y + 10.0));
+    let track = Rect::from_center_size(sr.center(), vec2(sr.width(), 4.0));
+    let to_pos = |db: f32| openpt_model::fader_db_to_pos(if db <= prm.min + 0.05 { -144.0 } else { db });
+    let from_pos = |pos: f32| prm.clamp(openpt_model::fader_pos_to_db(pos.clamp(0.0, 1.0)));
+    let pos = to_pos(db);
+    let hx = track.min.x + track.width() * pos;
+    let handle = Rect::from_center_size(pos2(hx, track.center().y), vec2(10.0, 18.0));
+    let sresp = ui.interact(sr.expand2(vec2(5.0, 0.0)), ui.id().with("trim-gain-slider"), Sense::click_and_drag());
+    let mut new = None;
+    if sresp.double_clicked() || (sresp.clicked() && crate::mix_window::click_mods(ui).alt) {
+        new = Some(prm.default);
+    } else if sresp.drag_started()
+        && let Some(at) = sresp.interact_pointer_pos()
+        && !handle.expand(3.0).contains(at)
+    {
+        new = Some(from_pos((at.x - track.min.x) / track.width()));
+    } else if sresp.dragged() {
+        let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        let dx = sresp.drag_delta().x / track.width() * if fine { 0.1 } else { 1.0 };
+        if dx != 0.0 {
+            new = Some(from_pos(pos + dx));
+        }
+    } else if sresp.hovered() {
+        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+        if wheel != 0.0 {
+            new = Some(from_pos(pos + wheel * 0.001));
+        }
+    }
+    if let Some(v) = new
+        && (v - db).abs() > f32::EPSILON
+    {
+        set(prm.id, v);
+    }
+
+    let p = ui.painter();
+    for mark in [12.0f32, 6.0, 0.0, -6.0, -12.0, -24.0, -48.0] {
+        let x = track.min.x + track.width() * openpt_model::fader_db_to_pos(mark);
+        p.vline(x, track.max.y + 4.0..=track.max.y + 7.0, Stroke::new(1.0, LABEL.gamma_multiply(0.6)));
+    }
+    p.rect_filled(track.expand(1.0), 2.5, Color32::from_black_alpha(90));
+    p.rect_filled(track, 2.0, READOUT_BG);
+    let zero = track.min.x + track.width() * openpt_model::fader_db_to_pos(0.0);
+    let (a, b) = if hx < zero { (hx, zero) } else { (zero, hx) };
+    if b - a > 0.5 {
+        p.rect_filled(Rect::from_x_y_ranges(a..=b, track.y_range()), 1.0, Color32::from_rgb(76, 140, 210));
+    }
+    let face = if sresp.hovered() || sresp.dragged() { Color32::from_rgb(214, 216, 220) } else { Color32::from_rgb(186, 188, 192) };
+    p.rect_filled(handle.translate(vec2(1.0, 2.0)), 2.0, Color32::from_black_alpha(100));
+    p.rect(handle, 2.0, face, Stroke::new(1.0, PANEL_EDGE), StrokeKind::Inside);
+    p.vline(handle.center().x, handle.min.y + 3.0..=handle.max.y - 3.0, Stroke::new(1.0, Color32::from_rgb(60, 62, 66)));
+    sresp.on_hover_text(prm.name);
+}
+
+#[derive(Clone, Default)]
+struct TrimMeter {
+    pos: Option<usize>,
+    level: [f32; 2],
+    hold: [f32; 2],
+    hold_at: [f64; 2],
+    clip: bool,
+    t: f64,
+}
+
+fn trim_meter(ui: &mut Ui, area: Rect, scope: Option<&Scope>) {
+    let id = ui.id().with("trim-meter");
+    let now = ui.input(|i| i.time);
+    let (chans, pos, peaks) = scope.map_or((1, None, [0.0f32; 2]), |sc| {
+        sc.read(|d| {
+            let n = (d.readout.round() as usize).clamp(1, 2);
+            let mut buf = vec![0.0f32; 4096];
+            let mut pk = [0.0f32; 2];
+            for (c, v) in pk.iter_mut().enumerate().take(n) {
+                d.latest(true, c, &mut buf);
+                *v = buf.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            }
+            (n, Some(d.pos), pk)
+        })
+    });
+    let mut st: TrimMeter = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let fresh = pos.is_some() && pos != st.pos;
+    let dt = if st.t > 0.0 { (now - st.t).clamp(0.0, 0.5) as f32 } else { 0.0 };
+    let fall = 10f32.powf(-26.0 * dt / 20.0);
+    for (c, peak) in peaks.iter().enumerate() {
+        let pk = if fresh { *peak } else { 0.0 };
+        st.level[c] = pk.max(st.level[c] * fall);
+        if pk >= st.hold[c] || now - st.hold_at[c] > 1.5 {
+            st.hold[c] = pk.max(st.level[c]);
+            st.hold_at[c] = now;
+        }
+        st.clip |= pk >= 1.0;
+    }
+    st.pos = pos;
+    st.t = now;
+
+    let bars = Rect::from_min_max(pos2(area.max.x - if chans == 2 { 22.0 } else { 10.0 }, area.min.y), area.max);
+    crate::widgets::meter_scale(ui.painter(), bars, bars.min.x - 2.0);
+    for c in 0..chans {
+        let b = Rect::from_min_size(pos2(bars.min.x + c as f32 * 12.0, bars.min.y), vec2(10.0, bars.height()));
+        crate::widgets::meter(ui, b, st.level[c], st.hold[c], st.clip);
+    }
+    if ui.interact(bars, id.with("click"), Sense::click()).on_hover_text(t!("Click to clear the clip indicator")).clicked() {
+        st.clip = false;
+        st.hold = [0.0; 2];
+    }
+    if st.level.iter().chain(st.hold.iter()).any(|v| *v > 1e-5) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+    }
+    ui.data_mut(|d| d.insert_temp(id, st));
 }
 
 fn eq7_panel(ui: &mut Ui, info: &PluginInfo, ins: &Insert, set: &mut dyn FnMut(&str, f32)) {
@@ -518,6 +692,7 @@ pub fn panel_width(info: &PluginInfo) -> f32 {
     }
     match info.id {
         "eq_7band" => 9.0 * 78.0 + 24.0,
+        "trim" => TRIM_W,
         "compressor" | "expander_gate" => (12.0 + 200.0 + 50.0 + 3.0 * CELL.x + 12.0).max(5.0 * CELL.x + 24.0),
         id => match sections_of(id) {
             Some((sections, meter)) => {

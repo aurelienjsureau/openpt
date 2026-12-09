@@ -1846,7 +1846,7 @@ fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     if track.kind.is_midi() {
         opts.extend(["notes", "regions", "blocks"]);
     } else if track.kind.has_playlist() {
-        opts.extend(["waveform", "blocks", "clip_gain", "playlists"]);
+        opts.extend(["waveform", "blocks", "playlists"]);
         if track.elastic.as_deref().is_some_and(|a| a != "none") {
             opts.extend(["warp", "analysis"]);
         }
@@ -1935,7 +1935,12 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         let selected = &app.engine.session().edit.selected_tracks;
         if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![tid] }
     };
+    let all_inactive = {
+        let s = app.engine.session();
+        selection.iter().all(|t| s.track(TrackId(*t)).is_some_and(|t| t.inactive))
+    };
     for (label, cmd) in items {
+        let label = if cmd == "track.make_inactive" && all_inactive { "Make Active" } else { label };
         if ui.button(label).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
@@ -2320,7 +2325,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
         };
         crate::waveform::draw(&painter.with_clip_rect(xf), s, tl, prev, audio, track.channels(), body_r, tail);
     }
-    let show_gain = s.edit.flag("view.clip.gain_line") && (!clip.gain_env.is_empty() || clip.gain_db.abs() > 0.01 || track.view == "clip_gain");
+    let show_gain = !dim && gain_line_view(s, track);
     if show_gain && body_r.height() > 12.0 {
         let gy = |db: f32| body_r.max.y - 3.0 - ((db.clamp(-36.0, 36.0) + 36.0) / 72.0) * (body_r.height() - 6.0);
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
@@ -2652,9 +2657,10 @@ fn line_hit(s: &Session, track: &Track, lane: Rect, tl: Rect, q: Pos2, tool: Too
         let (value, grab) = if on_line { (line, vec2(0.0, line_y - q.y)) } else { (auto_value(lane, range, q.y), egui::Vec2::ZERO) };
         return Some(LineHit::Auto { param, point: None, at, value, per_px, grab, segment });
     }
-    if track.view != "clip_gain" {
+    if !gain_line_view(s, track) {
         return None;
     }
+    let gain_view = track.view == "clip_gain";
     let c = clip_at(track, at).filter(|c| c.is_audio())?;
     let span = gain_span(s, lane);
     let per_px = 72.0 / (span.1 - span.0 - 6.0).max(1.0);
@@ -2665,7 +2671,7 @@ fn line_hit(s: &Session, track: &Track, lane: Rect, tl: Rect, q: Pos2, tool: Too
     }
     let line_y = gain_y(span, line);
     let on_line = (line_y - q.y).abs() < 5.0;
-    if !on_line && !trim {
+    if !on_line && !(trim && gain_view) {
         return None;
     }
     let (db, grab) = if on_line || trim { (line, vec2(0.0, line_y - q.y)) } else { (gain_db_of_y(span, q.y), egui::Vec2::ZERO) };
@@ -2762,6 +2768,10 @@ fn press_line(app: &mut SoundApp, track: TrackId, hit: LineHit, alt: bool, press
             app.gesture = Some(Gesture::GainPoint { clip, track, at, grab, press, moved: false });
         }
     }
+}
+
+fn gain_line_view(s: &Session, track: &Track) -> bool {
+    matches!(track.view.as_str(), "waveform" | "clip_gain") && s.edit.flag("view.clip.gain_line")
 }
 
 fn snap(s: &Session, at: Samples) -> Samples {
@@ -2935,7 +2945,9 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
         }
         other => other,
     };
-    let on_line = line_hit(&s, track, lane, tl, origin, tool, mods.command || mods.ctrl).is_some();
+    let line_drag = matches!(app.gesture, Some(Gesture::AutoPoint { .. } | Gesture::GainPoint { .. } | Gesture::LineTrim { .. }));
+    let on_line = line_drag || line_hit(&s, track, lane, tl, origin, tool, mods.command || mods.ctrl).is_some();
+    let drag_start = resp.drag_started() && !line_drag;
     let eff = if auto_view.is_some() && tool == Tool::Smart { Tool::Selector } else { eff };
     if resp.hovered() {
         let icon = match eff {
@@ -3005,7 +3017,7 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
     {
         press_line(app, track.id, h, crate::mix_window::click_mods(ui).alt, p);
     }
-    let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };
+    let gain_drag = if drag_start { gain_icon_at(origin) } else { None };
     if let Some(c) = gain_drag {
         if s.edit.selected_tracks.is_empty() && s.edit.selected_clips.is_empty() {
             let _ = app.engine.execute("edit.select", &json!({"clips": [c.id.0]}));
@@ -3016,17 +3028,13 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
         let fader_bottom = pos2(origin.x.max(screen.min.x + 26.0), y);
         let fine = mods.command || mods.ctrl;
         app.gesture = Some(Gesture::ClipGain { clip: c.id, track: track.id, pos, anchor: (origin.y, pos), fine, fader_bottom });
-    } else if resp.drag_started()
-        && let Some((c, fade_in)) = curve_handle
-    {
+    } else if drag_start && let Some((c, fade_in)) = curve_handle {
         let fade = if fade_in { c.fade_in } else { c.fade_out };
         let anchor = (origin.y, fade.gain(0.5));
         let height = (lane.height() - 2.0 - clip_name_height(&s, lane)).max(1.0);
         app.gesture = Some(Gesture::FadeCurve { clip: c.id, fade_in, curvature: fade_curve_drag_value(fade, anchor, height, p.y), anchor, height });
         ui.ctx().request_repaint();
-    } else if resp.drag_started()
-        && let (Some(fade_in), Some(c)) = (fade_corner, hit.as_ref())
-    {
+    } else if drag_start && let (Some(fade_in), Some(c)) = (fade_corner, hit.as_ref()) {
         app.gesture = fade_drag_range(c, fade_in, at).map(|range| Gesture::Fade {
             clip: c.id,
             track: track.id,
@@ -3034,7 +3042,7 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
             to: if fade_in { range.end } else { range.start },
         });
         ui.ctx().request_repaint();
-    } else if resp.drag_started() && !on_line {
+    } else if drag_start && !on_line {
         app.gesture = match eff {
             Tool::Selector | Tool::Smart => Some(Gesture::Select { track: track.id, anchor: snap(&s, at_origin), tracks: vec![track.id] }),
             Tool::Grabber if openpt_engine::cmd::tool_variant(&s.edit, Tool::Grabber) == "separation" && !s.edit.selection.is_empty() => {
@@ -3631,14 +3639,18 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     }
     ui.separator();
     ui.menu_button(t!("Clip Gain"), |ui| {
+        let (line_on, info_on) = {
+            let ed = &app.engine.session().edit;
+            (ed.flag("view.clip.gain_line"), ed.flag("view.clip.gain_info"))
+        };
         for (label, id) in [
             ("Bypass", "clip.gain_bypass"),
             ("Render", "clip.gain_render"),
             ("Clear", "edit.clear_clip_gain"),
             ("Cut", "edit.cut_clip_gain"),
             ("Copy", "edit.copy_clip_gain"),
-            ("Show Clip Gain Line", "view.clip_gain_line"),
-            ("Show Clip Gain Info", "view.clip_gain_info"),
+            (if line_on { "Hide Clip Gain Line" } else { "Show Clip Gain Line" }, "view.clip_gain_line"),
+            (if info_on { "Hide Clip Gain Info" } else { "Show Clip Gain Info" }, "view.clip_gain_info"),
         ] {
             item(app, ui, label, id);
         }
@@ -3792,13 +3804,6 @@ fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
             }
         }
         ui.ctx().request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
-    }
-    if !app.is_playing()
-        && let Some((clip_sel, before)) = app.grab_anchor
-        && clip_sel == sel
-    {
-        let x = x_of(s, tl, before.start);
-        painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.5, t.playhead));
     }
     if app.is_playing() {
         let x = x_of(s, tl, app.position());

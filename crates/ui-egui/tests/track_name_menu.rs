@@ -37,3 +37,26 @@ fn right_click_on_a_track_name_opens_the_track_menu() {
     right_click(&mut h, pos2(strip.center().x, 900.0 - 17.0));
     assert!(h.query_by_label("Make Inactive").is_some(), "the Mix strip's name plate");
 }
+
+#[test]
+fn an_inactive_track_offers_make_active() {
+    let mut engine = openpt_engine::Engine::default();
+    engine.execute("track.new", &serde_json::json!({"name": "Voice"})).unwrap();
+    let id = engine.session().tracks[0].id.0;
+    engine.execute("track.make_inactive", &serde_json::json!({"tracks": [id]})).unwrap();
+    let app = SoundApp::new(engine, None, Services::default());
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let row = h.state().edit_layout.rows[0].1;
+    right_click(&mut h, pos2(row[0] + 60.0, row[1] + 10.0));
+    assert!(h.query_by_label("Make Inactive").is_none());
+    h.get_by_label("Make Active").click();
+    h.run_steps(3);
+    assert!(!h.state().engine.session().tracks[0].inactive, "the track is active again");
+}

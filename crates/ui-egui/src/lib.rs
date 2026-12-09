@@ -673,11 +673,7 @@ impl SoundApp {
         if self.engine.transport.playing {
             return self.engine.transport.position;
         }
-        let sel = self.engine.session().edit.selection;
-        match self.grab_anchor {
-            Some((clip_sel, before)) if clip_sel == sel => before.start,
-            _ => sel.start,
-        }
+        self.engine.session().edit.selection.start
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
@@ -1621,9 +1617,9 @@ impl SoundApp {
     }
 
     pub fn play_from_selection(&mut self) {
-        let sel = self.effective_play_selection();
+        self.play_sel = Some(self.effective_play_selection());
         let s = self.engine.session();
-        self.play_sel = Some(sel);
+        let sel = s.edit.selection;
         let preroll = if s.edit.pre_post_roll { s.edit.pre_roll } else { 0 };
         let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
         if s.edit.loop_playback && !sel.is_empty() {

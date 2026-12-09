@@ -613,9 +613,9 @@ fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
                     let scope = openpt_dsp::scope::find(tid.0, slot);
                     let salt = egui::Id::new(("open-plugin", tid.0, slot));
-                    if !crate::open_ui::panel(ui, info, &ins.params, scope, salt, &mut |id, v| changes.push((id.to_string(), v))) {
+                    if !crate::open_ui::panel(ui, info, &ins.params, scope.clone(), salt, &mut |id, v| changes.push((id.to_string(), v))) {
                         let gr = app.meters.get(&tid).map_or(0.0, |m| m.gr);
-                        crate::plugin_ui::panel(ui, info, &ins, gr, |id, v| changes.push((id.to_string(), v)));
+                        crate::plugin_ui::panel(ui, info, &ins, gr, scope.as_deref(), |id, v| changes.push((id.to_string(), v)));
                     }
                 });
                 for (id, v) in changes {

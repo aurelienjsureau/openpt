@@ -433,6 +433,12 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     match id? {
         "edit.undo" => Some(e.undo_label().map_or_else(|| "Can't Undo".into(), |l| format!("Undo {l}"))),
         "edit.redo" => Some(e.redo_label().map_or_else(|| "Can't Redo".into(), |l| format!("Redo {l}"))),
+        "track.make_inactive" => {
+            let s = e.session();
+            let sel = &s.edit.selected_tracks;
+            let all_off = !sel.is_empty() && sel.iter().all(|t| s.track(*t).is_some_and(|t| t.inactive));
+            Some(t!(if all_off { "Make Active" } else { "Make Inactive" }).to_string())
+        }
         _ => None,
     }
 }

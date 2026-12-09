@@ -38,7 +38,13 @@ pub static OPEN_DRT_INFO: PluginInfo = PluginInfo {
     audiosuite: false,
 };
 
-const VEL_REF_DB: f32 = -54.0;
+pub fn velocity(peak: f32, loudest: f32) -> u8 {
+    if !(peak > 0.0 && loudest > 0.0) {
+        return 1;
+    }
+    let rel = (peak / loudest).min(1.0);
+    (127.0 * rel.sqrt()).round().clamp(1.0, 127.0) as u8
+}
 
 struct Detector {
     sr: f32,
@@ -167,7 +173,6 @@ impl Detector {
 #[derive(Debug, Clone, Copy, Default)]
 struct Pending {
     remain: usize,
-    level: f32,
     raw: f32,
 }
 
@@ -230,6 +235,7 @@ pub struct OpenDrt {
     gate_len: usize,
     gate_left: usize,
     note_on: Option<u8>,
+    loudest: f32,
     midi: Vec<(usize, [u8; 3])>,
     col_hop: usize,
     col_n: usize,
@@ -269,6 +275,7 @@ impl OpenDrt {
             gate_len: 0,
             gate_left: 0,
             note_on: None,
+            loudest: 0.0,
             midi: Vec::with_capacity(256),
             col_hop: 288,
             col_n: 0,
@@ -301,15 +308,11 @@ impl OpenDrt {
         }
     }
 
-    fn fire(&mut self, i: usize, level: f32, raw: f32, want_audio: bool, want_midi: bool) {
+    fn fire(&mut self, i: usize, raw: f32, want_audio: bool, want_midi: bool) {
         let note = self.p.v(P_NOTE).round().clamp(0.0, 127.0) as u8;
-        let vel = if self.p.on(P_DYNVEL) {
-            let db = crate::gain_to_db(raw.max(1.0e-6));
-            let n = ((db - VEL_REF_DB) / -VEL_REF_DB).clamp(0.0, 1.0);
-            (1.0 + (n * 126.0).round()).clamp(1.0, 127.0) as u8
-        } else {
-            110
-        };
+        self.loudest = self.loudest.max(raw);
+        let dynamic = self.p.on(P_DYNVEL);
+        let vel = if dynamic { velocity(raw, self.loudest) } else { 110 };
         if want_midi {
             if let Some(n) = self.note_on {
                 self.push_midi(i, [0x80, n, 0]);
@@ -320,9 +323,8 @@ impl OpenDrt {
         }
         if want_audio {
             let trig = crate::db_to_gain(self.p.v(P_TRIG));
-            let floor = crate::db_to_gain(self.p.v(P_FLOOR));
             self.spike_left = self.spike_len;
-            self.spike = (trig * (level / (floor * 4.0).max(1.0e-3)).clamp(0.25, 1.0)).min(trig);
+            self.spike = if dynamic && self.loudest > 0.0 { trig * (raw / self.loudest).clamp(1.0e-4, 1.0) } else { trig };
         }
     }
 }
@@ -353,12 +355,14 @@ impl Plugin for OpenDrt {
         self.gate_len = (self.sr * 0.030).round() as usize;
         self.spike_left = 0;
         self.note_on = None;
+        self.loudest = 0.0;
     }
 
     fn reset(&mut self) {
         self.det = Detector::new(self.sr);
         self.pending = [Pending::default(); 16];
         self.spike_left = 0;
+        self.loudest = 0.0;
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
@@ -385,7 +389,7 @@ impl Plugin for OpenDrt {
                 if ph.remain > 0 {
                     self.pending[k].remain -= 1;
                     if ph.remain == 1 {
-                        self.fire(i, ph.level, ph.raw, want_audio, want_midi);
+                        self.fire(i, ph.raw, want_audio, want_midi);
                     }
                 }
             }
@@ -419,7 +423,7 @@ impl Plugin for OpenDrt {
                 }
                 let delay = la.saturating_sub(onset_age).max(1);
                 if let Some(ph) = self.pending.iter_mut().find(|p| p.remain == 0) {
-                    *ph = Pending { remain: delay, level: hit, raw };
+                    *ph = Pending { remain: delay, raw };
                 }
                 let age = self.det.last_peak_age;
                 if age <= self.col_n || self.held.is_empty() {
@@ -533,5 +537,38 @@ mod tests {
         for (n, want) in notes.iter().zip([4_800usize, 19_200, 33_600]) {
             assert!((*n as i64 - (want + la) as i64).abs() < 48, "{n} vs {}", want + la);
         }
+    }
+
+    #[test]
+    fn velocity_follows_the_level_relative_to_the_loudest_hit() {
+        let sr = 48_000.0;
+        let mut d = OpenDrt::new();
+        d.prepare(sr, 512, 1);
+        let mut x = vec![0.0f32; 72_000];
+        for (hit, amp) in [(4_800usize, 0.8f32), (24_000, 0.4), (43_200, 0.2), (62_400, 0.8)] {
+            for k in 0..2400 {
+                x[hit + k] = amp * (-(k as f32) / 300.0).exp() * (std::f32::consts::TAU * 80.0 * k as f32 / sr).sin();
+            }
+        }
+        let mut vels = Vec::new();
+        let mut spikes = Vec::new();
+        for chunk in x.chunks(512) {
+            let mut io = vec![chunk.to_vec()];
+            d.process(&mut io, chunk.len());
+            spikes.extend(io[0].windows(2).filter(|w| w[0] == 0.0 && w[1] > 0.0).map(|w| w[1]));
+            let mut m = Vec::with_capacity(64);
+            d.take_midi_out(&mut m);
+            vels.extend(m.into_iter().filter(|(_, msg)| msg[0] == 0x90).map(|(_, msg)| msg[2]));
+        }
+        assert_eq!(vels.len(), 4, "{vels:?}");
+        assert_eq!(vels[0], 127);
+        assert!((86..=94).contains(&vels[1]), "{vels:?}");
+        assert!((60..=68).contains(&vels[2]), "{vels:?}");
+        assert_eq!(vels[3], 127);
+        assert_eq!(spikes.len(), 4, "{spikes:?}");
+        let db = |k: usize| 20.0 * (spikes[k] / spikes[0]).log10();
+        assert!((db(1) + 6.0).abs() < 1.5, "{spikes:?}");
+        assert!((db(2) + 12.0).abs() < 1.5, "{spikes:?}");
+        assert!(db(3).abs() < 0.5, "{spikes:?}");
     }
 }

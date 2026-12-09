@@ -201,6 +201,7 @@ pub struct Trim {
     p: Params,
     ch: usize,
     g: Smoother,
+    scope: std::sync::Arc<crate::scope::Scope>,
 }
 
 impl Default for Trim {
@@ -211,7 +212,7 @@ impl Default for Trim {
 
 impl Trim {
     pub fn new() -> Self {
-        Self { p: Params::new(&TRIM_PARAMS), ch: 0, g: Smoother::new(1.0) }
+        Self { p: Params::new(&TRIM_PARAMS), ch: 0, g: Smoother::new(1.0), scope: crate::scope::Scope::new() }
     }
 
     fn update(&mut self) {
@@ -236,6 +237,17 @@ impl Plugin for Trim {
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         apply_gain(io, frames, self.ch, &mut self.g);
+        let ch = self.ch.min(io.len());
+        if ch > 0
+            && let Some(mut d) = self.scope.try_write()
+        {
+            d.push_audio(&io[..ch], frames, true);
+            d.readout = ch as f32;
+        }
+    }
+
+    fn scope(&self) -> Option<std::sync::Arc<crate::scope::Scope>> {
+        Some(std::sync::Arc::clone(&self.scope))
     }
 }
 

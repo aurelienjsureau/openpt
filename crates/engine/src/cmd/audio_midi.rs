@@ -79,14 +79,14 @@ pub fn drt_hits(mono: &[f32], rate: u32, sensitivity: f32, retrigger_ms: f32) ->
     let secs: Vec<f64> = times.iter().map(|&t| t as f64 / r).collect();
     let notes = openpt_transcribe::classify_hits(mono, rate, &secs);
     let span = (0.03 * r) as usize;
-    times
-        .iter()
-        .zip(secs)
+    let peaks: Vec<f32> =
+        times.iter().map(|&t| mono.get(t..(t + span).min(mono.len())).unwrap_or(&[]).iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
+    let loudest = peaks.iter().fold(0.0f32, |m, &v| m.max(v));
+    secs.into_iter()
         .zip(notes)
-        .map(|((&t, at), note)| {
-            let peak = mono.get(t..(t + span).min(mono.len())).unwrap_or(&[]).iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let db = 20.0 * peak.max(1e-6).log10();
-            let velocity = ((db + 40.0) / 40.0 * 107.0 + 20.0).clamp(1.0, 127.0) as u8;
+        .zip(peaks)
+        .map(|((at, note), peak)| {
+            let velocity = openpt_dsp::plugins::open_drt::velocity(peak, loudest);
             openpt_transcribe::DrumHit { at, note, velocity, strength: peak }
         })
         .collect()

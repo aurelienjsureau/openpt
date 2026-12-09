@@ -97,6 +97,8 @@ fn smart_tool_edits_on_the_line_and_selects_away_from_it() {
 #[test]
 fn grabber_edits_the_clip_gain_line() {
     let (mut h, kick) = harness("clip_gain", "grabber");
+    h.state_mut().run("view.clip_gain_line", json!({"value": true})).unwrap();
+    h.run_steps(2);
     let [_, bottom, left, _] = lane(&h, kick);
     let s = h.state().engine.session();
     let clip = s.track(kick).unwrap().clips().first().cloned().unwrap();
@@ -150,6 +152,8 @@ fn with_a_selection_the_line_moves_as_a_plateau() {
 #[test]
 fn with_a_selection_the_clip_gain_line_moves_as_a_plateau() {
     let (mut h, kick) = harness("clip_gain", "grabber");
+    h.state_mut().run("view.clip_gain_line", json!({"value": true})).unwrap();
+    h.run_steps(2);
     let [_, bottom, left, _] = lane(&h, kick);
     let s = h.state().engine.session();
     let clip = s.track(kick).unwrap().clips().first().cloned().unwrap();
@@ -290,4 +294,41 @@ fn ctrl_on_the_line_between_two_breakpoints_adds_one() {
     let pts = volume_points(&h, kick);
     assert_eq!(pts.len(), 3, "a breakpoint added between the two: {pts:?}");
     assert!(pts[1].0 > at(x0) && pts[1].0 < at(x1) && (pts[1].1 - vol).abs() < 0.3, "{pts:?}");
+}
+
+#[test]
+fn the_clip_gain_line_is_edited_in_the_waveform_view() {
+    let (mut h, kick) = harness("waveform", "grabber");
+    h.state_mut().run("view.clip_gain_line", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    let [_, bottom, left, _] = lane(&h, kick);
+    let s = h.state().engine.session();
+    let clip = s.track(kick).unwrap().clips().first().cloned().unwrap();
+    let spp = s.edit.zoom.samples_per_px;
+    let xc = |at: i64| left + ((at - s.edit.zoom.scroll) as f64 / spp) as f32;
+    let x = (xc(clip.start) + xc(clip.end())) / 2.0;
+    let mut y_line = None;
+    for k in 0..200 {
+        let y = bottom - 2.0 - k as f32 * 0.5;
+        h.event(Event::PointerMoved(pos2(x, y)));
+        h.run_steps(1);
+        if h.output().platform_output.cursor_icon == egui::CursorIcon::PointingHand {
+            y_line = Some(y);
+            break;
+        }
+    }
+    let y = y_line.expect("the gain line shows the add cursor in the waveform view");
+    drag(&mut h, pos2(x, y), pos2(x, y - 25.0));
+    let s = h.state().engine.session();
+    let c = s.find_clip(clip.id).unwrap().1;
+    assert!(!c.gain_env.is_empty(), "a gain breakpoint: {:?} {}", c.gain_env, c.gain_db);
+    assert_eq!(s.find_clip(clip.id).unwrap().1.start, clip.start, "the clip did not move");
+
+    h.state_mut().run("view.clip_gain_line", json!({"value": false})).unwrap();
+    h.run_steps(2);
+    let before = h.state().engine.session().find_clip(clip.id).unwrap().1.gain_env.clone();
+    h.event(Event::PointerMoved(pos2(x + 40.0, y)));
+    h.run_steps(1);
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::PointingHand, "hidden line is not editable");
+    assert_eq!(h.state().engine.session().find_clip(clip.id).unwrap().1.gain_env, before);
 }

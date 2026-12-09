@@ -212,3 +212,32 @@ fn every_guide_shortcut_reaches_its_command() {
     let failures: Vec<String> = GUIDE.iter().filter_map(|(spec, want, what)| reaches(spec, want).err().map(|e| format!("{e}   ({what})"))).collect();
     assert!(failures.is_empty(), "{} of {} shortcuts miss:\n{}", failures.len(), GUIDE.len(), failures.join("\n"));
 }
+
+fn tool_after(first: Key, second: Key) -> openpt_model::Tool {
+    let app = SoundApp::new(openpt_engine::demo::demo_engine(), None, Services::default());
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.event(key(first, true));
+    h.run_steps(1);
+    h.event(key(second, true));
+    h.run_steps(1);
+    h.event(key(second, false));
+    h.event(key(first, false));
+    h.run_steps(2);
+    h.state().engine.session().edit.tool
+}
+
+#[test]
+fn f6_f7_and_f7_f8_together_pick_the_smart_tool() {
+    assert_eq!(tool_after(Key::F6, Key::F7), openpt_model::Tool::Smart);
+    assert_eq!(tool_after(Key::F7, Key::F6), openpt_model::Tool::Smart);
+    assert_eq!(tool_after(Key::F8, Key::F7), openpt_model::Tool::Smart);
+    assert_eq!(tool_after(Key::F6, Key::F8), openpt_model::Tool::Grabber);
+}
