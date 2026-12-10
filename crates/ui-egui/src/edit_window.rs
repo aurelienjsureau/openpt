@@ -1663,9 +1663,9 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
                     let db = openpt_model::fader_pos_to_db((openpt_model::fader_db_to_pos(vol) + k).clamp(0.0, 1.0)).clamp(-144.0, 12.0);
                     crate::mix_window::ui_volume(app, &ui, id, db);
                 } else {
-                    for (n, p0) in pan.iter().enumerate().take(2) {
-                        let v = (p0 + 2.0 * k).clamp(-1.0, 1.0);
-                        crate::mix_window::ui_pan(app, &ui, id, n, v);
+                    let side = ui.input(|x| x.pointer.press_origin()).map_or(0, |o| usize::from(stereo && o.x >= vr.center().x));
+                    if let Some(p0) = pan.get(side) {
+                        crate::mix_window::ui_pan(app, &ui, id, side, (p0 + 2.0 * k).clamp(-1.0, 1.0));
                     }
                 }
             }
