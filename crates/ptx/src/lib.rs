@@ -334,11 +334,17 @@ fn regions(d: &[u8], all: &[&Block], s: &mut PtxSession) {
             channels.push((name, map));
         }
     }
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for map in all.iter().filter(|b| b.content_type == 0x1054) {
         for (index, t) in map.children.iter().filter(|b| b.content_type == 0x1052).enumerate() {
             let label = string_at(d, t.start).map(|x| x.0);
             let owner = match &label {
-                Some(n) => s.tracks.iter().any(|tr| &tr.name == n).then(|| (n.clone(), 0)),
+                Some(n) => s.tracks.iter().find(|tr| &tr.name == n).map(|tr| {
+                    let k = seen.entry(n.clone()).or_default();
+                    let ch = if tr.stereo { *k } else { 0 };
+                    *k += 1;
+                    (n.clone(), ch)
+                }),
                 None => channels.iter().find_map(|(name, map)| map.iter().position(|c| usize::from(*c) == index).map(|ch| (name.clone(), ch))),
             };
             let Some((track, channel)) = owner else { continue };
