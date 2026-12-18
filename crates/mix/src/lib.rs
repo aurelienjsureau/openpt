@@ -2632,6 +2632,18 @@ pub fn ara_take_edited() -> bool {
     }
 }
 
+pub fn take_crashed_plugins() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        openpt_vst3_host::contain::install();
+        openpt_vst3_host::contain::take()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+}
+
 pub fn ara_crashed() -> Vec<String> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {

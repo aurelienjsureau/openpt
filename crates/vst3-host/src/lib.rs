@@ -36,6 +36,9 @@ mod ara;
 mod ara_sys;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
+pub mod contain;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
 mod ffi;
 #[allow(unsafe_code)]
 pub mod keyhook;

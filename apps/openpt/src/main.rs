@@ -108,6 +108,10 @@ impl eframe::App for App {
         self.0.recorder = None;
         self.0.player = None;
         openpt_playback::devices::release_asio();
+        #[cfg(not(target_arch = "wasm32"))]
+        if openpt_vst3_host::contain::any() {
+            openpt_vst3_host::contain::end_process();
+        }
         openpt_engine::shutdown_plugin_hosts();
     }
 }

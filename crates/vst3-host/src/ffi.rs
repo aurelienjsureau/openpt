@@ -1203,6 +1203,10 @@ pub(crate) struct Instance {
 
 unsafe impl Send for Instance {}
 
+fn object_crashed(c: &ComPtr<sv::IComponent>) -> bool {
+    crate::contain::module_crashed(unsafe { (*c.as_ptr()).vtbl }.cast())
+}
+
 pub(crate) fn release_instance(inst: &mut std::mem::ManuallyDrop<Instance>) {
     if !inst.crashed() {
         unsafe { std::mem::ManuallyDrop::drop(inst) };
@@ -1399,7 +1403,7 @@ impl Instance {
     }
 
     pub fn crashed(&self) -> bool {
-        self.crashed.is_some()
+        self.crashed.is_some() || object_crashed(&self.component)
     }
 
     fn bus_count(&self, media: sv::MediaTypes, dir: sv::BusDirections) -> i32 {
@@ -1922,7 +1926,7 @@ impl EditorLink {
             sb::kResultFalse
         };
         let g = self.lock();
-        let component = g.component.as_ref()?;
+        let component = g.component.as_ref().filter(|c| !object_crashed(c))?;
         let comp = Instance::read_state(|s| guarded(|| unsafe { component.getState(s) }).unwrap_or_else(failed))?;
         let ctrl = match &g.controller {
             Some(c) => Instance::read_state(|s| guarded(|| unsafe { c.getState(s) }).unwrap_or_else(failed)).unwrap_or_default(),

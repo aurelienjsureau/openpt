@@ -533,12 +533,16 @@ impl Doc {
         unsafe { self.iface.as_ref() }
     }
 
+    fn gone(&self) -> bool {
+        self.crashed || self.iface().and_then(|i| i.beginEditing).is_some_and(|f| crate::contain::module_crashed(f as *const c_void))
+    }
+
     fn live(&self) -> bool {
         self.tracks.values().any(|s| !s.renderers.is_empty())
     }
 
     fn store(&mut self) -> Option<Vec<u8>> {
-        if self.crashed {
+        if self.gone() {
             return None;
         }
         let i = *self.iface()?;
@@ -630,6 +634,9 @@ impl Doc {
     }
 
     fn sync(&mut self, t: &AraTrack, instance: u64) {
+        if self.gone() {
+            return;
+        }
         let whole;
         let t = if self.one_region {
             whole = join_clips(t);
@@ -743,6 +750,9 @@ pub(crate) unsafe fn bind(component: *mut c_void, track: &AraTrack) -> Option<Bi
         return None;
     };
     let evt = unsafe { &**(entry as *const *const EntryPointVtbl) };
+    if crate::contain::module_crashed(evt.get_factory as *const c_void) {
+        return None;
+    }
     let factory = unsafe { (evt.get_factory)(entry).as_ref() };
     let Some(factory) = factory else {
         unsafe { (evt.base.release)(entry) };
@@ -830,7 +840,7 @@ pub fn store_documents() -> Vec<(String, Vec<u8>)> {
 
 pub fn take_edited() -> bool {
     let mut docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
-    for (_, d) in docs.iter_mut().filter(|(_, d)| d.live() && !d.crashed) {
+    for (_, d) in docs.iter_mut().filter(|(_, d)| d.live() && !d.gone()) {
         let Some(f) = d.iface().and_then(|i| i.notifyModelUpdates) else { continue };
         let ctrl = d.ctrl;
         if let Err(code) = crate::ffi::guarded(|| unsafe { f(ctrl) }) {
@@ -843,7 +853,7 @@ pub fn take_edited() -> bool {
 
 pub fn crashed_documents() -> Vec<String> {
     let docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
-    docs.iter().filter(|(_, d)| d.crashed && d.live()).map(|(_, d)| d.name.clone()).collect()
+    docs.iter().filter(|(_, d)| d.gone() && d.live()).map(|(_, d)| d.name.clone()).collect()
 }
 
 pub fn bound_tracks() -> Vec<u64> {
@@ -867,7 +877,7 @@ pub fn sync_track(track: &AraTrack) {
 pub fn finish_restores() {
     let mut docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
     for (k, d) in docs.iter_mut() {
-        if !d.live() || d.crashed {
+        if !d.live() || d.gone() {
             continue;
         }
         let Some(bytes) = d.restore.take().or_else(|| take_pending(k)) else { continue };
@@ -905,7 +915,7 @@ pub fn bindings() -> Vec<(u64, String)> {
 
 pub fn select_clips(clips: &[u64]) {
     let docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
-    for (_, d) in docs.iter() {
+    for (_, d) in docs.iter().filter(|(_, d)| !d.gone()) {
         for seq in d.tracks.values().filter(|s| !s.renderers.is_empty()) {
             seq.notify_selection(clips);
         }

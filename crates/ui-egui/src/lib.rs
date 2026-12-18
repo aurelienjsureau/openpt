@@ -434,6 +434,7 @@ pub struct SoundApp {
     reopen_editor: Option<(TrackId, usize)>,
     ara_edited_at: Option<std::time::Instant>,
     last_autosave: Option<std::time::Instant>,
+    pub plugin_crash: Option<String>,
     pub dialogs: dialogs::Dialogs,
     pub meters: HashMap<TrackId, MeterDisplay>,
     pub main_meter: MeterDisplay,
@@ -542,6 +543,7 @@ impl SoundApp {
             reopen_editor: None,
             ara_edited_at: None,
             last_autosave: None,
+            plugin_crash: None,
             dialogs: dialogs::Dialogs::default(),
             meters: HashMap::new(),
             main_meter: MeterDisplay::default(),
@@ -1273,6 +1275,19 @@ impl SoundApp {
         }
     }
 
+    fn notice_crashed_plugins(&mut self) {
+        let crashed = openpt_mix::take_crashed_plugins();
+        if crashed.is_empty() {
+            return;
+        }
+        let what = if self.write_autosave() {
+            t!("crashed in the background and no longer works. Your session was autosaved: save it, then restart OpenPT.")
+        } else {
+            t!("crashed in the background and no longer works. Save your session, then restart OpenPT.")
+        };
+        self.plugin_crash = Some(format!("{} {what}", crashed.join(", ")));
+    }
+
     fn notice_ara_edits(&mut self) {
         let edited = openpt_mix::ara_take_edited();
         if edited && self.player.as_ref().is_some_and(Player::any_editor_open) {
@@ -1928,6 +1943,7 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
+        self.notice_crashed_plugins();
         widgets::set_meter_kind(&self.ui.meter_type);
         let light = theme::wants_light(ctx, self.ui.theme);
         if self.theme_applied != Some(light) || theme::is_light() != light {
@@ -1986,8 +2002,10 @@ impl SoundApp {
             }
         }
         self.plugin_load = self.player.as_ref().and_then(|p| p.pump_session(std::time::Duration::from_millis(40)));
-        progress::plugin_load(self, ctx);
-        progress::plugin_scan(ctx);
+        if self.fonts_ready {
+            progress::plugin_load(self, ctx);
+            progress::plugin_scan(ctx);
+        }
         self.autosave_changes();
         self.write_automation(ctx);
         self.autosave();

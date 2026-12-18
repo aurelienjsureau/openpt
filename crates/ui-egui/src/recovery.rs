@@ -42,8 +42,29 @@ fn show_history(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+fn show_crash(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(text) = app.plugin_crash.clone() else { return };
+    let mut open = true;
+    let mut close = false;
+    egui::Window::new(egui::RichText::new(t!("Plug-in crashed")).font(bold(13.0)))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
+        .fit_screen(ctx)
+        .show(ctx, |ui| {
+            ui.label(text);
+            ui.separator();
+            close = ui.button(t!("OK")).clicked();
+        });
+    if close || !open {
+        app.plugin_crash = None;
+    }
+}
+
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     show_history(app, ctx);
+    show_crash(app, ctx);
     let Some(left) = app.leftovers.first().cloned() else { return };
     let mut open = true;
     let mut recover = None;
