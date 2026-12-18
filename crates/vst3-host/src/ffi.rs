@@ -447,6 +447,7 @@ impl Bundle {
             .or_else(|| GainReduction::query(inst.component.as_ptr().cast()));
         inst.editor = Arc::new(EditorLink {
             outputs: Mutex::new(Vec::with_capacity(OUTPUTS_CAP)),
+            state_crashed: std::sync::atomic::AtomicBool::new(false),
             inner: Mutex::new(EditorInner { component: Some(inst.component.clone()), controller: inst.controller.clone(), ..EditorInner::default() }),
         });
         Ok(inst)
@@ -1222,6 +1223,30 @@ fn guarded_process(p: &ComPtr<sv::IAudioProcessor>, data: &mut sv::ProcessData) 
     if code != 0 { Err(code) } else { Ok(r) }
 }
 
+#[cfg(seh_guard)]
+pub(crate) fn guarded<R>(call: impl FnOnce() -> R) -> Result<R, u32> {
+    unsafe extern "C" {
+        fn openpt_guarded_call(f: unsafe extern "C" fn(*mut std::ffi::c_void), ctx: *mut std::ffi::c_void) -> u32;
+    }
+    unsafe extern "C" fn run<F: FnOnce() -> R, R>(ctx: *mut std::ffi::c_void) {
+        let (f, out) = unsafe { &mut *ctx.cast::<(Option<F>, Option<R>)>() };
+        if let Some(f) = f.take() {
+            *out = Some(f());
+        }
+    }
+    fn start<F: FnOnce() -> R, R>(f: F) -> Result<R, u32> {
+        let mut ctx = (Some(f), None::<R>);
+        let code = unsafe { openpt_guarded_call(run::<F, R>, (&raw mut ctx).cast()) };
+        ctx.1.filter(|_| code == 0).ok_or(code)
+    }
+    start(call)
+}
+
+#[cfg(not(seh_guard))]
+pub(crate) fn guarded<R>(call: impl FnOnce() -> R) -> Result<R, u32> {
+    Ok(call())
+}
+
 #[cfg(not(seh_guard))]
 fn guarded_process(p: &ComPtr<sv::IAudioProcessor>, data: &mut sv::ProcessData) -> Result<i32, u32> {
     Ok(unsafe { p.process(data) })
@@ -1771,6 +1796,7 @@ struct EditorInner {
 pub(crate) struct EditorLink {
     inner: Mutex<EditorInner>,
     outputs: Mutex<Vec<(u32, f64)>>,
+    state_crashed: std::sync::atomic::AtomicBool,
 }
 
 impl EditorLink {
@@ -1886,11 +1912,20 @@ impl EditorLink {
     }
 
     pub fn save_state(&self) -> Option<Vec<u8>> {
+        use std::sync::atomic::Ordering;
+        if self.state_crashed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let failed = |code: u32| {
+            self.state_crashed.store(true, Ordering::Relaxed);
+            log::error!("plug-in crashed while giving its settings (exception {code:#010x}); its last saved settings are kept");
+            sb::kResultFalse
+        };
         let g = self.lock();
         let component = g.component.as_ref()?;
-        let comp = Instance::read_state(|s| unsafe { component.getState(s) })?;
+        let comp = Instance::read_state(|s| guarded(|| unsafe { component.getState(s) }).unwrap_or_else(failed))?;
         let ctrl = match &g.controller {
-            Some(c) => Instance::read_state(|s| unsafe { c.getState(s) }).unwrap_or_default(),
+            Some(c) => Instance::read_state(|s| guarded(|| unsafe { c.getState(s) }).unwrap_or_else(failed)).unwrap_or_default(),
             None => Vec::new(),
         };
         let mut out = Vec::with_capacity(12 + comp.len() + ctrl.len());
@@ -2394,12 +2429,13 @@ mod window {
         Key,
         ExtKey,
         Listen,
+        Ara,
         Auto,
         Bypass,
     }
 
     fn one_row_width(h: &EditorHeader, k: f64) -> i32 {
-        ((if h.takes_key { 794.0 } else { 512.0 }) * k).round() as i32
+        (((if h.takes_key { 794.0 } else { 512.0 }) + if h.ara.is_some() { 44.0 } else { 0.0 }) * k).round() as i32
     }
 
     fn header_height(h: &EditorHeader, width: i32, k: f64) -> i32 {
@@ -2425,13 +2461,16 @@ mod window {
             out.push((Item::Listen, at(r2, x + 198.0, x + 268.0), ""));
         }
         let right = width - px(8.0);
+        if h.ara.is_some() {
+            out.push((Item::Ara, RECT { left: right - px(166.0), top: r2.0, right: right - px(128.0), bottom: r2.1 }, ""));
+        }
         out.push((Item::Auto, RECT { left: right - px(122.0), top: r2.0, right: right - px(70.0), bottom: r2.1 }, ""));
         out.push((Item::Bypass, RECT { left: right - px(64.0), top: r2.0, right, bottom: r2.1 }, ""));
         out
     }
 
     fn min_width(hwnd: HWND) -> i32 {
-        (448.0 * dpi_scale(hwnd)).round() as i32
+        (456.0 * dpi_scale(hwnd)).round() as i32
     }
 
     fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -2546,6 +2585,11 @@ mod window {
                     fill(hdc, r, rgb(70, 72, 76));
                     text(hdc, "Auto", r, bright, DT_CENTER);
                 }
+                Item::Ara => {
+                    let on = h.ara == Some(true);
+                    fill(hdc, r, if on { rgb(40, 110, 200) } else { rgb(70, 72, 76) });
+                    text(hdc, "ARA", r, if on { rgb(255, 255, 255) } else { bright }, DT_CENTER);
+                }
                 Item::Bypass => {
                     fill(hdc, r, if h.bypass { rgb(40, 110, 200) } else { rgb(70, 72, 76) });
                     text(hdc, "Bypass", r, if h.bypass { rgb(255, 255, 255) } else { bright }, DT_CENTER);
@@ -2657,6 +2701,7 @@ mod window {
                     n => Some(HeaderAction::ShowLane(n - 10)),
                 }
             }
+            Item::Ara => Some(HeaderAction::Ara),
             Item::Bypass => Some(HeaderAction::Bypass),
         };
         if let Some(a) = action {
@@ -3154,5 +3199,12 @@ mod seh_guard_tests {
         code = 0;
         let r = unsafe { super::openpt_guarded_process(works as *const _, std::ptr::null_mut(), (&mut v as *mut i32).cast(), &mut code) };
         assert_eq!((r, code, v), (0, 0, 7));
+    }
+
+    #[test]
+    fn a_crash_inside_any_guarded_call_is_caught() {
+        let crash = super::guarded(|| unsafe { crashes(std::ptr::null_mut(), std::ptr::null_mut()) });
+        assert_eq!(crash, Err(0xC000_0005));
+        assert_eq!(super::guarded(|| 7), Ok(7));
     }
 }

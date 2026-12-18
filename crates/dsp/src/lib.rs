@@ -298,11 +298,13 @@ pub struct EditorHeader {
     pub key_listen: bool,
     pub automated: Vec<String>,
     pub last_touched: Option<String>,
+    pub ara: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HeaderAction {
     Bypass,
+    Ara,
     Preset(Option<usize>),
     PrevPreset,
     NextPreset,

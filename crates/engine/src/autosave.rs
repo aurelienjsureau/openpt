@@ -1,4 +1,4 @@
-use crate::io::{Recording, open_session, sanitize_name};
+use crate::io::{Recording, open_session_from, sanitize_name};
 use crate::{Engine, EngineError, Result};
 use openpt_audio_io::{BitDepth, EncodeOptions, FileFormat};
 use openpt_model::{Session, SourceAudio, SourceId};
@@ -14,6 +14,11 @@ const ORIGIN: &str = "origin";
 const LOCK: &str = "lock";
 const RECORDING: &str = "recording.json";
 const INTERVAL: Duration = Duration::from_secs(1);
+const AUDIO: &str = "Audio Files";
+const HISTORY: &str = " History";
+pub const KEPT: usize = 10;
+const HOURLY_FOR: Duration = Duration::from_secs(86_400);
+const KEPT_FOR: Duration = Duration::from_secs(30 * 86_400);
 const STOPPED: &str = "the autosave thread stopped";
 
 pub struct Autosaver {
@@ -24,6 +29,7 @@ pub struct Autosaver {
 
 enum Job {
     Write(Arc<Session>, Option<String>, Option<Recording>),
+    Keep,
     Close(bool),
     Flush(Sender<std::result::Result<(), String>>),
 }
@@ -42,6 +48,10 @@ impl Autosaver {
 
     pub fn write(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
         self.send(Job::Write(session, origin, recording));
+    }
+
+    pub fn keep(&self) {
+        self.send(Job::Keep);
     }
 
     pub fn close(&self, keep: bool) {
@@ -99,6 +109,14 @@ impl Writer {
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
                     let _ = reply.send(self.written.clone());
+                }
+                Ok(Job::Keep) => {
+                    self.write_pending();
+                    if let Some(a) = &self.folder
+                        && let Err(e) = keep_copy(&self.root, &a.dir)
+                    {
+                        report(&self.failure, e.to_string());
+                    }
                 }
                 Ok(Job::Close(keep)) => {
                     if keep {
@@ -164,7 +182,7 @@ impl Autosave {
 
     fn write(&mut self, session: &Session, origin: Option<&str>, recording: Option<&Recording>) -> Result<()> {
         let base = origin.and_then(|p| Path::new(p).parent()).and_then(|p| std::path::absolute(p).ok());
-        let audio_dir = self.dir.join("Audio Files");
+        let audio_dir = self.dir.join(AUDIO);
         let mut s = session.clone();
         let mut copies = BTreeMap::new();
         for src in &mut s.sources {
@@ -239,12 +257,11 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
         drop(lock);
         match saved {
             Ok(saved) if recording || origin_saved.is_none_or(|o| saved > o) => {
-                let text = std::fs::read_to_string(dir.join(SESSION)).unwrap_or_default();
-                let named = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("name")?.as_str().map(str::to_string));
-                let name = named.unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                let name = session_name(&dir);
                 out.push(Leftover { dir, name, origin, saved, recording });
             }
-            _ => {
+            Ok(_) => set_aside(&dir),
+            Err(_) => {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
@@ -253,12 +270,118 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
     out
 }
 
+fn session_name(dir: &Path) -> String {
+    let text = std::fs::read_to_string(dir.join(SESSION)).unwrap_or_default();
+    let named = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("name")?.as_str().map(str::to_string));
+    named.unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned())
+}
+
+fn history_root(root: &Path) -> PathBuf {
+    let name = root.file_name().unwrap_or_default().to_string_lossy();
+    root.with_file_name(format!("{name}{HISTORY}"))
+}
+
+pub fn history(root: &Path) -> Vec<Leftover> {
+    let dirs = std::fs::read_dir(history_root(root)).into_iter().flatten().flatten().map(|d| d.path());
+    let mut out: Vec<Leftover> = dirs
+        .filter_map(|dir| {
+            let saved = std::fs::metadata(dir.join(SESSION)).and_then(|m| m.modified()).ok()?;
+            let origin = std::fs::read_to_string(dir.join(ORIGIN)).ok().filter(|o| !o.is_empty());
+            let recording = dir.join(RECORDING).is_file();
+            let named = dir.file_name()?.to_string_lossy().into_owned();
+            let name = named.rsplit_once(' ').map_or(named.as_str(), |(n, _)| n).to_string();
+            Some(Leftover { name, dir, origin, saved, recording })
+        })
+        .collect();
+    out.sort_by_key(|l| std::cmp::Reverse(l.saved));
+    out
+}
+
+fn keep_copy(root: &Path, from: &Path) -> Result<()> {
+    let file = from.join(SESSION);
+    let saved = match std::fs::metadata(&file).and_then(|m| m.modified()) {
+        Ok(saved) => saved,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(&file, err)),
+    };
+    let stamp = saved.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let name = sanitize_name(&session_name(from));
+    let dir = history_root(root).join(format!("{name} {stamp}"));
+    if dir.join(SESSION).is_file() {
+        return Ok(());
+    }
+    let copied = copy_into(from, &dir).and_then(|()| {
+        let f = std::fs::OpenOptions::new().write(true).open(dir.join(SESSION))?;
+        f.set_modified(saved)
+    });
+    if let Err(err) = copied {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(io_error(&dir, err));
+    }
+    let origin = std::fs::read_to_string(from.join(ORIGIN)).ok().filter(|o| !o.is_empty());
+    let (mine, others): (Vec<_>, Vec<_>) = history(root).into_iter().partition(|l| l.name == name && l.origin == origin);
+    let now = SystemTime::now();
+    let keep = kept_copies(&mine.iter().map(|l| l.saved).collect::<Vec<_>>(), now);
+    let outdated = others.iter().filter(|l| now.duration_since(l.saved).is_ok_and(|age| age > KEPT_FOR));
+    for l in mine.iter().zip(keep).filter(|(_, keep)| !keep).map(|(l, _)| l).chain(outdated) {
+        let _ = std::fs::remove_dir_all(&l.dir);
+    }
+    Ok(())
+}
+
+fn kept_copies(newest_first: &[SystemTime], now: SystemTime) -> Vec<bool> {
+    let mut last_hour = None;
+    newest_first
+        .iter()
+        .enumerate()
+        .map(|(i, saved)| {
+            let age = now.duration_since(*saved).unwrap_or_default();
+            let hour = saved.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() / 3600;
+            let newest_of_hour = last_hour.replace(hour) != Some(hour);
+            age <= KEPT_FOR && (i < KEPT || (newest_of_hour && age <= HOURLY_FOR))
+        })
+        .collect()
+}
+
+fn copy_into(from: &Path, dir: &Path) -> std::io::Result<()> {
+    let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(from.join(SESSION))?)?;
+    let (old, new) = (from.join(AUDIO), dir.join(AUDIO));
+    std::fs::create_dir_all(dir)?;
+    for src in doc.get_mut("sources").and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+        let Some(path) = src.get_mut("path") else { continue };
+        let Some(audio) = path.as_str().and_then(|p| Path::new(p).strip_prefix(&old).ok()).map(Path::to_path_buf) else { continue };
+        std::fs::create_dir_all(&new)?;
+        let (a, b) = (old.join(&audio), new.join(&audio));
+        if !b.exists() && std::fs::hard_link(&a, &b).is_err() {
+            std::fs::copy(&a, &b)?;
+        }
+        *path = b.to_string_lossy().into_owned().into();
+    }
+    for file in [ORIGIN, RECORDING] {
+        if from.join(file).is_file() {
+            std::fs::copy(from.join(file), dir.join(file))?;
+        }
+    }
+    write_synced(&dir.join(SESSION), &serde_json::to_vec(&doc)?)
+}
+
+pub fn set_aside(dir: &Path) {
+    match dir.parent().map_or(Ok(()), |root| keep_copy(root, dir)) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Err(e) => log::warn!("the autosave stays in place: {e}"),
+    }
+}
+
 pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     let mut r = Engine::default();
-    let mut missing = open_session(&mut r, &left.dir.join(SESSION).to_string_lossy())?;
+    let home = left.origin.as_deref().and_then(|o| Path::new(o).parent());
+    let mut missing = open_session_from(&mut r, &left.dir.join(SESSION).to_string_lossy(), home)?;
     let mut s = r.session().clone();
     let unfinished = unfinished_takes(left, &s, &mut missing);
-    if let Some(home) = left.origin.as_deref().and_then(|o| Path::new(o).parent()) {
+    if let Some(home) = home {
+        s.folder = Some(home.to_path_buf());
         for src in s.sources.iter_mut().filter(|src| !src.unsaved) {
             if let Ok(rel) = Path::new(&src.path).strip_prefix(home) {
                 src.path = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
@@ -296,8 +419,12 @@ fn unfinished_takes(left: &Leftover, s: &Session, skipped: &mut Vec<String>) -> 
 }
 
 fn take_folders(left: &Leftover) -> Vec<PathBuf> {
-    let saved = left.origin.as_deref().and_then(|o| Path::new(o).parent()).map(|d| d.join("Audio Files"));
-    let unsaved = left.dir.parent().map(|root| root.join(sanitize_name(&left.name)).join("Audio Files"));
+    let saved = left.origin.as_deref().and_then(|o| Path::new(o).parent()).map(|d| d.join(AUDIO));
+    let root = left.dir.parent().map(|root| match root.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(HISTORY)) {
+        Some(name) => root.with_file_name(name),
+        None => root.to_path_buf(),
+    });
+    let unsaved = root.map(|root| root.join(sanitize_name(&left.name)).join(AUDIO));
     saved.into_iter().chain(unsaved).filter_map(|d| std::fs::canonicalize(d).ok()).collect()
 }
 
@@ -365,6 +492,7 @@ fn io_error(path: &Path, err: std::io::Error) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::open_session;
     use openpt_audio_io::AudioBuffer;
     use openpt_model::{ChannelFormat, Clip, TrackKind};
     use serde_json::json;
@@ -562,6 +690,101 @@ mod tests {
         assert_eq!(levels(&reopened), [0.5]);
         Autosave::create(&root, "Song").unwrap().discard();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_recovered_without_its_audio_finds_it_once_it_is_back() {
+        let dir = folder("autosave-missing-audio");
+        let (root, home) = (dir.join("Autosave"), dir.join("Song"));
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("Song.openpt").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path).unwrap();
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        std::fs::rename(home.join(AUDIO), dir.join("away")).unwrap();
+        let left = leftovers(&root);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &left[0]).unwrap().len(), 1);
+        crate::io::save_session(&mut r, &path).unwrap();
+        let _ = std::fs::remove_dir_all(home.join(AUDIO));
+        std::fs::rename(dir.join("away"), home.join(AUDIO)).unwrap();
+        let mut back = Engine::default();
+        assert_eq!(open_session(&mut back, &path).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&back), [0.5]);
+        assert!(Path::new(&back.session().sources[0].path).is_relative());
+        let lost = root.join("Song 1-2").join(AUDIO).join(Path::new(&back.session().sources[0].path).file_name().unwrap());
+        back.session_mut().sources[0].path = lost.to_string_lossy().into_owned();
+        std::fs::write(&path, back.session().to_json().unwrap()).unwrap();
+        assert_eq!(open_session(&mut back, &path).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&back), [0.5]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discarded_work_stays_recoverable_with_its_audio() {
+        let dir = folder("autosave-set-aside");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), None, None).unwrap();
+        drop(a);
+        set_aside(&leftovers(&root)[0].dir);
+        assert!(leftovers(&root).is_empty());
+        let kept = history(&root);
+        assert_eq!(kept.len(), 1);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &kept[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_autosave_per_hour_is_kept_for_a_day_past_the_last_ten() {
+        let minutes = |m: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 * 86_400 + m * 60);
+        let now = minutes(30 * 60);
+        let saved: Vec<SystemTime> = (0..900).map(|i| minutes(30 * 60 - 2 * i)).collect();
+        let keep = kept_copies(&saved, now);
+        assert!(keep[..KEPT].iter().all(|k| *k));
+        let hourly: Vec<u64> = (KEPT as u64..900).filter(|i| keep[*i as usize]).map(|i| 30 * 60 - 2 * i).collect();
+        assert_eq!(hourly, (6..29).rev().map(|h| h * 60 + 58).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn the_last_ten_autosaves_of_each_session_are_kept() {
+        let dir = folder("autosave-history");
+        let root = dir.join("Autosave");
+        let other = Autosaver::new(root.clone());
+        let mut e = Engine::default();
+        e.session_mut().name = "Other".into();
+        other.write(e.session_arc(), None, None);
+        other.keep();
+        other.flush().unwrap();
+        let w = Autosaver::new(root.clone());
+        let mut e = Engine::default();
+        e.session_mut().name = "Song".into();
+        for k in 0..13 {
+            e.session_mut().edit.zoom.scroll = k;
+            w.write(e.session_arc(), None, None);
+            w.keep();
+            w.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        w.close(false);
+        w.flush().unwrap();
+        let kept = history(&root);
+        let songs: Vec<_> = kept.iter().filter(|l| l.name == "Song").collect();
+        assert_eq!((songs.len(), kept.len()), (KEPT, KEPT + 1));
+        let scroll = |l: &Leftover| {
+            let mut r = Engine::default();
+            recover(&mut r, l).unwrap();
+            r.session().edit.zoom.scroll
+        };
+        assert_eq!((scroll(songs[0]), scroll(songs[KEPT - 1])), (12, 3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

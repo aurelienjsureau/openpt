@@ -2,8 +2,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 
 pub(crate) fn plugin_name(id: &str) -> String {
-    let bare = id.strip_prefix(openpt_model::MULTI_OUT_PREFIX).unwrap_or(id);
-    let bare = bare.strip_prefix(openpt_model::MULTI_MONO_PREFIX).unwrap_or(bare);
+    let bare = openpt_model::bare_plugin_id(id);
     crate::mix_window::plugin_info(bare).map_or_else(|| bare.to_string(), |p| p.name.to_string())
 }
 

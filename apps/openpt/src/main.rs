@@ -169,6 +169,9 @@ fn save_prefs(ui: &UiState) {
     }
 }
 
+const AUDIO_FILES: &[&str] =
+    &["wav", "wave", "bwf", "aif", "aiff", "aifc", "flac", "mp3", "ogg", "oga", "m4a", "m4b", "aac", "mp4", "caf", "mkv", "webm"];
+
 fn services() -> Services {
     Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
@@ -180,12 +183,13 @@ fn services() -> Services {
                     .add_filter("Pro Tools Session", &["ptx", "ptxt"]),
                 "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
                 "renderer.hrtf" => d.add_filter("SOFA HRTF", &["sofa"]),
-                _ => d.add_filter(
-                    "Audio",
-                    &["wav", "wave", "bwf", "aif", "aiff", "aifc", "flac", "mp3", "ogg", "oga", "m4a", "m4b", "aac", "mp4", "caf", "mkv", "webm"],
-                ),
+                _ => d.add_filter("Audio", AUDIO_FILES),
             };
             d.pick_file().map(|p| p.to_string_lossy().into_owned())
+        })),
+        pick_audio: Some(Box::new(|| {
+            let files = rfd::FileDialog::new().add_filter("Audio", AUDIO_FILES).pick_files().unwrap_or_default();
+            files.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
         })),
         pick_save: Some(Box::new(|purpose: &str, default: &str| {
             let path = std::path::Path::new(default);

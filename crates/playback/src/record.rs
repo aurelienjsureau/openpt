@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -292,6 +292,87 @@ impl Recorder {
 }
 
 impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+pub struct PrintTap {
+    pub(crate) track: TrackId,
+    shared: Shared,
+    start: AtomicI64,
+}
+
+impl PrintTap {
+    pub(crate) fn begin(&self, at: i64) {
+        self.start.store(at, Ordering::Release);
+    }
+
+    pub(crate) fn capture(&self, data: &[f32], owed: &mut usize) {
+        if self.shared.armed.load(Ordering::Acquire) {
+            self.shared.capture(data, owed);
+        }
+    }
+}
+
+struct Print {
+    tap: Arc<PrintTap>,
+    writer: Option<std::thread::JoinHandle<Takes>>,
+    live: Arc<Mutex<LiveTake>>,
+}
+
+pub struct PrintRecorder {
+    prints: Vec<Print>,
+    pub sample_rate: u32,
+}
+
+impl PrintRecorder {
+    pub fn start(takes: Vec<(TrackId, usize, PathBuf)>, sample_rate: u32) -> Result<PrintRecorder, String> {
+        let mut r = PrintRecorder { prints: Vec::new(), sample_rate };
+        for (track, channels, path) in takes {
+            let take = TakeWriter::create(track, (0..channels).collect(), path, sample_rate)?;
+            let live = Arc::clone(&take.live);
+            let ring = CaptureRing::new((sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
+            let tap = Arc::new(PrintTap { track, shared: Shared::new(ring), start: AtomicI64::new(i64::MIN) });
+            tap.shared.armed.store(true, Ordering::Release);
+            let t = Arc::clone(&tap);
+            let writer = std::thread::Builder::new()
+                .name("print writer".into())
+                .spawn(move || write_takes(&t.shared, vec![take], channels))
+                .map_err(|e| e.to_string())?;
+            r.prints.push(Print { tap, writer: Some(writer), live });
+        }
+        Ok(r)
+    }
+
+    pub fn taps(&self) -> Vec<Arc<PrintTap>> {
+        self.prints.iter().map(|p| Arc::clone(&p.tap)).collect()
+    }
+
+    pub fn live_take(&self, track: TrackId) -> Option<MutexGuard<'_, LiveTake>> {
+        let p = self.prints.iter().find(|p| p.tap.track == track)?;
+        Some(p.live.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn trouble(&self) -> Option<Trouble> {
+        self.prints.iter().find_map(|p| p.tap.shared.failed.lock().unwrap_or_else(PoisonError::into_inner).take()).map(Trouble::Disk)
+    }
+
+    pub fn finish(&mut self) -> (Option<i64>, Takes) {
+        let start = self.prints.iter().map(|p| p.tap.start.load(Ordering::Acquire)).find(|s| *s != i64::MIN);
+        self.prints.iter().for_each(|p| p.tap.shared.armed.store(false, Ordering::Release));
+        let (mut done, mut problem) = (Vec::new(), None);
+        for p in &mut self.prints {
+            let (takes, failed) = p.writer.take().and_then(|w| w.join().ok()).unwrap_or_default();
+            let lost = p.tap.shared.dropped.load(Ordering::Relaxed) > 0;
+            done.extend(takes);
+            problem = problem.or(failed).or_else(|| lost.then(|| "part of the print was lost: the disk was too slow".into()));
+        }
+        (start, (done, problem))
+    }
+}
+
+impl Drop for PrintRecorder {
     fn drop(&mut self) {
         self.finish();
     }

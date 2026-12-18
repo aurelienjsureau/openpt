@@ -520,6 +520,13 @@ pub enum Route {
 
 pub const MULTI_MONO_PREFIX: &str = "mm:";
 pub const MULTI_OUT_PREFIX: &str = "mo:";
+pub const NO_ARA_PREFIX: &str = "na:";
+
+pub fn bare_plugin_id(id: &str) -> &str {
+    let id = id.strip_prefix(NO_ARA_PREFIX).unwrap_or(id);
+    let id = id.strip_prefix(MULTI_OUT_PREFIX).unwrap_or(id);
+    id.strip_prefix(MULTI_MONO_PREFIX).unwrap_or(id)
+}
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Insert {
@@ -550,6 +557,8 @@ pub struct Insert {
     pub outputs: Vec<BusId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automated: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_ara: bool,
 }
 
 fn yes() -> bool {
@@ -573,6 +582,7 @@ impl Insert {
             multi_out: false,
             outputs: Vec::new(),
             automated: Vec::new(),
+            no_ara: false,
         }
     }
 
@@ -592,11 +602,18 @@ impl Insert {
         if self.multi_out {
             id.insert_str(0, MULTI_OUT_PREFIX);
         }
+        if self.no_ara {
+            id.insert_str(0, NO_ARA_PREFIX);
+        }
         id
     }
 
     pub fn is_instance(&self, id: &str) -> bool {
-        let id = if self.multi_out { id.strip_prefix(MULTI_OUT_PREFIX) } else { Some(id) };
+        let id = if self.no_ara { id.strip_prefix(NO_ARA_PREFIX) } else { Some(id) };
+        let id = match id {
+            Some(i) if self.multi_out => i.strip_prefix(MULTI_OUT_PREFIX),
+            other => other,
+        };
         let id = match id {
             Some(i) if self.multi_mono => i.strip_prefix(MULTI_MONO_PREFIX),
             other => other,
@@ -794,6 +811,11 @@ mod tests {
         i.multi_mono = true;
         assert_eq!(i.instance_id(), "mm:vst3:00");
         assert!(i.is_instance("mm:vst3:00") && !i.is_instance("vst3:00"));
+        i.no_ara = true;
+        assert_eq!(i.instance_id(), "na:mm:vst3:00");
+        assert!(i.is_instance("na:mm:vst3:00") && !i.is_instance("mm:vst3:00"));
+        assert_eq!(bare_plugin_id(&i.instance_id()), "vst3:00");
+        i.no_ara = false;
         let back: Insert = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
         assert!(back.multi_mono);
         let old: Insert = serde_json::from_str(r#"{"plugin":"eq7"}"#).unwrap();

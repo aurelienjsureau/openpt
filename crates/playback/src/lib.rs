@@ -49,11 +49,11 @@ impl CaptureRing {
         self.data.lock().unwrap_or_else(PoisonError::into_inner).first().map_or(0, Vec::len)
     }
 
-    fn push(&self, block: &[Vec<f32>], n: usize) {
+    fn push(&self, block: &[Vec<f32>], span: std::ops::Range<usize>) {
         let mut d = self.data.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         d.resize_with(block.len(), Vec::new);
         for (out, ch) in d.iter_mut().zip(block) {
-            out.extend_from_slice(&ch[..n.min(ch.len())]);
+            out.extend_from_slice(ch.get(span.clone()).unwrap_or_default());
         }
     }
 
@@ -67,6 +67,7 @@ enum Cmd {
     OldSessions(SyncSender<Arc<Session>>),
     Input(Arc<record::InputRing>),
     Capture(Option<Arc<CaptureRing>>),
+    Prints(Vec<Arc<record::PrintTap>>),
     Lend { placeholder: Box<MixEngine>, reply: SyncSender<Box<MixEngine>> },
     Return(Box<MixEngine>),
     MidiInput(Arc<midi::MidiInputRing>),
@@ -252,7 +253,8 @@ struct AudioState {
     read: f64,
     device_rate: f64,
     input: Option<Arc<record::InputRing>>,
-    capture: Option<Arc<CaptureRing>>,
+    capture: Option<(Arc<CaptureRing>, Option<usize>)>,
+    prints: Vec<PrintFeed>,
     lent: bool,
     midi_input: Option<Arc<midi::MidiInputRing>>,
     midi_record: Option<Arc<midi::MidiRecordRing>>,
@@ -267,8 +269,35 @@ struct AudioState {
     out_latency_us: u64,
     cb_frame: usize,
     want_anchor: bool,
+    wrapped: bool,
     ltc_out: Option<(usize, sync::LtcEncoder)>,
     ltc_in: Option<(usize, sync::LtcDecoder)>,
+}
+
+struct PrintFeed {
+    tap: Arc<record::PrintTap>,
+    skip: Option<usize>,
+    owed: usize,
+    buf: Vec<Vec<f32>>,
+    frames: Vec<f32>,
+}
+
+impl PrintFeed {
+    fn feed(&mut self, s: &Session, mix: &MixEngine, pos: Samples, n: usize) {
+        let Some(t) = s.track(self.tap.track) else { return };
+        let late = mix.bus_input(t, n, &mut self.buf);
+        let skip = self.skip.get_or_insert_with(|| {
+            self.tap.begin(pos);
+            late
+        });
+        let from = (*skip).min(n);
+        *skip -= from;
+        self.frames.clear();
+        for i in from..n {
+            self.frames.extend(self.buf.iter().map(|c| c.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0)));
+        }
+        self.tap.capture(&self.frames, &mut self.owed);
+    }
 }
 
 fn new_engine(sr: f32) -> MixEngine {
@@ -291,6 +320,7 @@ impl AudioState {
             out_latency_us: 0,
             cb_frame: 0,
             want_anchor: false,
+            wrapped: false,
             ltc_out: None,
             ltc_in: None,
             fold: fold_gains(&session),
@@ -314,6 +344,7 @@ impl AudioState {
             device_rate,
             input: None,
             capture: None,
+            prints: Vec::new(),
             lent: false,
             midi_input: None,
             midi_record: None,
@@ -329,7 +360,10 @@ impl AudioState {
         while let Ok(c) = self.rx.try_recv() {
             match c {
                 Cmd::Input(r) => self.input = Some(r),
-                Cmd::Capture(c) => self.capture = c,
+                Cmd::Capture(c) => self.capture = c.map(|c| (c, None)),
+                Cmd::Prints(taps) => {
+                    self.prints = taps.into_iter().map(|tap| PrintFeed { tap, skip: None, owed: 0, buf: Vec::new(), frames: Vec::new() }).collect();
+                }
                 Cmd::Lend { placeholder, reply } if !self.lent => {
                     let eng = Box::new(std::mem::replace(&mut self.mix, *placeholder));
                     match reply.try_send(eng) {
@@ -385,11 +419,14 @@ impl AudioState {
                     self.end = end;
                     self.looped = looped.filter(|r| r.len() > 64);
                     self.playing = true;
+                    self.wrapped = false;
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.stream_start_us = 0;
                     self.rendered_samples = 0;
                     self.mix.reset();
+                    self.mix.recording = self.recording;
+                    self.mix.prime(&self.session, from);
                 }
                 Cmd::Stop => {
                     self.latency_probe = true;
@@ -459,10 +496,12 @@ impl AudioState {
             && self.pos >= l.end
         {
             self.pos = l.start;
+            self.wrapped = true;
         }
         if let Some(l) = self.looped {
             n = n.min(usize::try_from((l.end - self.pos).max(1)).unwrap_or(BLOCK));
         } else if let Some(e) = self.end {
+            let e = e.saturating_add(self.mix.latency as i64);
             if self.pos >= e {
                 self.playing = false;
                 self.end = None;
@@ -479,19 +518,14 @@ impl AudioState {
             self.pending_len = BLOCK;
             return;
         }
+        let mut anchor = None;
         if self.playing {
             let heard_us = self.cb_us + self.out_latency_us + (self.cb_frame as f64 * 1_000_000.0 / self.device_rate.max(1.0)) as u64;
             let speed = f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0;
             if let Ok(mut c) = self.shared.clock.try_lock() {
                 *c = ClockPoint { pos: self.pos, heard_us, playing: true, rate: self.session.sample_rate.as_f64(), speed };
             }
-            if self.want_anchor
-                && self.recording
-                && let Ok(mut a) = self.shared.rec_anchor.try_lock()
-            {
-                *a = Some((self.pos, heard_us));
-                self.want_anchor = false;
-            }
+            anchor = (self.want_anchor && self.recording).then_some(heard_us);
         }
         if let Some(ring) = &self.input {
             let ch = ring.channels.load(Ordering::Relaxed).max(1);
@@ -536,7 +570,11 @@ impl AudioState {
                     && self.playing
                     && let Some(rec_ring) = &self.midi_record
                 {
-                    let at_sample = self.pos.saturating_add(sample_offset as i64);
+                    let heard = self.pos.saturating_add(sample_offset as i64).saturating_sub(self.mix.latency as i64);
+                    let at_sample = match self.looped {
+                        Some(l) if heard < l.start && self.wrapped => heard.saturating_add(l.len()),
+                        _ => heard,
+                    };
                     for t in &self.session.tracks {
                         if t.kind.is_midi() && t.mixer.record_arm && !t.inactive && t.midi_from.is_none() && t.matches_midi_channel(ev.channel()) {
                             rec_ring.push(midi::RecordedMidiEvent { track_id: t.id.0, at_sample, event: ev });
@@ -551,10 +589,24 @@ impl AudioState {
         self.mix.split_objects = objects != 0;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
         if self.playing
-            && let Some(c) = &self.capture
+            && let Some((c, skip)) = &mut self.capture
         {
             let off = self.mix.main_offset.min(self.pending.len());
-            c.push(&self.pending[off..], n);
+            let skip = skip.get_or_insert(self.mix.latency);
+            let from = (*skip).min(n);
+            *skip -= from;
+            c.push(&self.pending[off..], from..n);
+        }
+        if self.playing && self.recording {
+            for p in &mut self.prints {
+                p.feed(&self.session, &self.mix, self.pos, n);
+            }
+        }
+        if let Some(heard_us) = anchor
+            && let Ok(mut a) = self.shared.rec_anchor.try_lock()
+        {
+            *a = Some((self.pos.saturating_sub(self.mix.latency as i64), heard_us));
+            self.want_anchor = false;
         }
         let fmt = self.session.main_format();
         if openpt_mix::monitor::Monitor::wanted(&self.session.atmos, fmt) {
@@ -609,7 +661,8 @@ impl AudioState {
         }
         if self.playing {
             self.pos += n as i64;
-            self.shared.position.store(self.pos, Ordering::Relaxed);
+            let shown = self.end.filter(|_| self.looped.is_none()).map_or(self.pos, |e| self.pos.min(e));
+            self.shared.position.store(shown, Ordering::Relaxed);
         }
     }
 
@@ -1200,6 +1253,10 @@ impl Player {
 
     pub fn set_capture(&self, ring: Option<Arc<CaptureRing>>) {
         let _ = self.tx.send(Cmd::Capture(ring));
+    }
+
+    pub fn set_prints(&self, taps: Vec<Arc<record::PrintTap>>) {
+        let _ = self.tx.send(Cmd::Prints(taps));
     }
 
     pub fn lend_engine(&self) -> Option<Box<MixEngine>> {
@@ -2093,5 +2150,69 @@ mod tests {
         }
         assert!(out.iter().any(|x| x.abs() > 0.1), "{:?}", &out[..8]);
         assert!(shared.position.load(Ordering::Relaxed) > 4096);
+    }
+
+    #[test]
+    fn prints_and_real_time_bounces_land_on_the_timeline() {
+        use openpt_model::{ChannelFormat, Clip, Insert, Route, SourceAudio, SourceId, TrackKind};
+        let mut s = openpt_model::Session::default();
+        s.edit.click = false;
+        let mut imp = vec![0.0f32; 48_000];
+        imp[6_000] = 0.5;
+        s.pool
+            .insert(SourceId(5), Arc::new(SourceAudio::new(openpt_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![imp.clone(), imp] })));
+        let (a, b) = (s.add_bus("A", ChannelFormat::Stereo), s.add_bus("Print", ChannelFormat::Stereo));
+        let src = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let id = s.new_clip_id();
+        let tr = s.track_mut(src).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 48_000));
+        tr.mixer.output = Route::Bus(a);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let mut ins = Insert::new("compressor");
+        ins.params.insert("lookahead".into(), 5.0);
+        ins.params.insert("ratio".into(), 1.0);
+        let m = &mut s.track_mut(aux).unwrap().mixer;
+        (m.input, m.output, m.inserts[0]) = (Route::Bus(a), Route::Bus(b), Some(ins));
+        let print = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let m = &mut s.track_mut(print).unwrap().mixer;
+        (m.input, m.record_arm) = (Route::Bus(b), true);
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            late: Mutex::default(),
+            clock: Mutex::default(),
+            rec_anchor: Mutex::new(None),
+            ltc_reading: Mutex::new(None),
+            out_latency: std::sync::atomic::AtomicU64::new(0),
+        });
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+        let dir = std::env::temp_dir().join(format!("openpt-print-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rec = record::PrintRecorder::start(vec![(print, 2, dir.join("Print_01.wav"))], 48_000).unwrap();
+        let ring = CaptureRing::with_capacity(2, 16_384);
+        tx.send(Cmd::Prints(rec.taps())).unwrap();
+        tx.send(Cmd::Capture(Some(Arc::clone(&ring)))).unwrap();
+        tx.send(Cmd::Recording(true)).unwrap();
+        tx.send(Cmd::Play { from: 1_000, end: Some(9_000), looped: None }).unwrap();
+        let mut out = vec![0.0f32; 2 * 512];
+        for _ in 0..40 {
+            st.fill(&mut out, 2);
+        }
+        assert!(!shared.playing.load(Ordering::Relaxed));
+        assert_eq!(shared.position.load(Ordering::Relaxed), 9_000);
+        let latency = st.mix.latency as i64;
+        assert!(latency > 0);
+        assert_eq!(shared.rec_anchor.lock().unwrap().unwrap().0, 1_000 - latency);
+        let peak = |c: &[f32]| c.iter().position(|x| x.abs() > 0.1);
+        let bounced = ring.take();
+        assert_eq!((bounced[0].len(), peak(&bounced[0])), (8_000, Some(5_000)));
+        let (start, (takes, problem)) = rec.finish();
+        assert_eq!((start, takes.len(), problem), (Some(1_000), 1, None));
+        let printed = openpt_audio_io::decode(&std::fs::read(&takes[0].1).unwrap(), None).unwrap().1.channels;
+        assert_eq!((printed[0].len(), peak(&printed[0])), (8_000, Some(5_000)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

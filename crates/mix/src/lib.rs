@@ -12,9 +12,9 @@ use openpt_model::{
     AutoParam, BusId, ChannelFormat, Clip, ClipContent, MidiFrom, Route, Session, SourceAudio, Speaker, SurroundPan, Track, TrackId, TrackKind,
 };
 use openpt_time::{Range, Samples, TICKS_PER_QUARTER};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub const MAIN_CHANNELS: usize = 2;
 
@@ -35,8 +35,7 @@ pub fn output_channels(s: &Session) -> usize {
 pub const INSTRUMENT_SLOT: usize = usize::MAX;
 
 pub fn is_third_party(id: &str) -> bool {
-    let id = id.strip_prefix(openpt_model::MULTI_OUT_PREFIX).unwrap_or(id);
-    let id = id.strip_prefix(openpt_model::MULTI_MONO_PREFIX).unwrap_or(id);
+    let id = openpt_model::bare_plugin_id(id);
     id.starts_with(openpt_vst3_host::ID_PREFIX) || id.starts_with(openpt_au_host::ID_PREFIX)
 }
 
@@ -99,6 +98,12 @@ pub fn create_instance_on(
     create_instance_with(id, state, sample_rate, max_block, ch, ara, false)
 }
 
+static ARA_PLUGINS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+pub fn speaks_ara(plugin: &str) -> bool {
+    ARA_PLUGINS.lock().unwrap_or_else(PoisonError::into_inner).contains(plugin)
+}
+
 fn create_instance_with(
     id: &str,
     state: Option<&[u8]>,
@@ -109,6 +114,7 @@ fn create_instance_with(
     offline: bool,
 ) -> Option<NewInstance> {
     let started = std::time::Instant::now();
+    let id = id.strip_prefix(openpt_model::NO_ARA_PREFIX).unwrap_or(id);
     let multi_out = id.starts_with(openpt_model::MULTI_OUT_PREFIX);
     let id = id.strip_prefix(openpt_model::MULTI_OUT_PREFIX).unwrap_or(id);
     let state_first = !multi_out;
@@ -127,6 +133,7 @@ fn create_instance_with(
         && plugin.ara_bind(t)
     {
         log::info!("{id}: ARA bound ({} clips)", t.clips.len());
+        ARA_PLUGINS.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_string());
     }
     plugin.set_multi_output(multi_out);
     plugin.set_offline(offline);
@@ -307,6 +314,10 @@ struct Strip {
     clip_fx: HashMap<u64, ClipFx>,
     clipbuf: Vec<Vec<f32>>,
     latency: usize,
+    inst_latency: usize,
+    feed_latency: usize,
+    arrival: usize,
+    midi_clock: u64,
     align: DelayLine,
     align_pre: DelayLine,
     out_extra: DelayLine,
@@ -400,6 +411,10 @@ impl Strip {
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
             latency: 0,
+            inst_latency: 0,
+            feed_latency: 0,
+            arrival: 0,
+            midi_clock: 0,
             align: DelayLine::default(),
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
@@ -443,6 +458,11 @@ pub struct MixEngine {
     pub latency: usize,
     track_latency: usize,
     pdc: bool,
+    printing: bool,
+    priming: bool,
+    clock: u64,
+    feeds: Vec<(TrackId, usize)>,
+    midi_wait: Vec<(u64, TrackId, [u8; 3])>,
     arrive: HashMap<BusId, usize>,
     main_arrive: usize,
     master_latency: usize,
@@ -458,6 +478,7 @@ pub struct MixEngine {
     pub midi_routed_at: Vec<(TrackId, Samples, [u8; 3])>,
     pub monitor_only: bool,
     pub recording: bool,
+    pub offline: bool,
     pub metronome: bool,
     external: bool,
     adopt: HashMap<(TrackId, usize), PreparedInstance>,
@@ -465,6 +486,8 @@ pub struct MixEngine {
     work: Vec<(usize, Strip)>,
     keys: HashMap<BusId, BusBuf>,
     key_latency: HashMap<BusId, usize>,
+    click: Vec<Vec<f32>>,
+    click_delay: DelayLine,
 }
 
 struct SlotCtx<'a> {
@@ -538,6 +561,11 @@ impl MixEngine {
             latency: 0,
             track_latency: 0,
             pdc: false,
+            printing: false,
+            priming: false,
+            clock: 0,
+            feeds: Vec::new(),
+            midi_wait: Vec::with_capacity(2048),
             arrive: HashMap::new(),
             main_arrive: 0,
             master_latency: 0,
@@ -552,6 +580,7 @@ impl MixEngine {
             midi_routed_at: Vec::with_capacity(2048),
             monitor_only: false,
             recording: false,
+            offline: false,
             metronome: false,
             external: false,
             adopt: HashMap::new(),
@@ -559,6 +588,8 @@ impl MixEngine {
             work: Vec::new(),
             keys: HashMap::new(),
             key_latency: HashMap::new(),
+            click: Vec::new(),
+            click_delay: DelayLine::default(),
         }
     }
 
@@ -647,12 +678,41 @@ impl MixEngine {
             s.align_pre.clear();
             s.out_extra.clear();
             s.send_lines.iter_mut().for_each(DelayLine::clear);
+            s.extra_align.iter_mut().for_each(DelayLine::clear);
+            s.key_wait.clear();
+            s.key_lag_lines.iter_mut().for_each(|(line, _)| line.clear());
+            s.key_feed.iter_mut().for_each(|(_, _, line, _)| line.clear());
+            s.plugins.iter_mut().flatten().for_each(|p| p.dry_line.clear());
         }
+        self.object_delay.iter_mut().for_each(DelayLine::clear);
+        self.click_delay.clear();
         self.meters.clear();
         self.main_meter = StripMeter::default();
         self.midi_input.clear();
         self.midi_routed.clear();
         self.midi_routed_at.clear();
+        self.midi_wait.clear();
+        self.strips.values_mut().for_each(|st| st.midi_out.clear());
+    }
+
+    pub fn prime(&mut self, s: &Session, pos: Samples) {
+        if !s.tracks.iter().any(|t| self.triggered_by(s, t, true).is_some()) {
+            return;
+        }
+        let monitor_only = std::mem::replace(&mut self.monitor_only, true);
+        self.priming = true;
+        for _ in 0..4 {
+            self.render(s, pos, 64, &mut []);
+        }
+        self.priming = false;
+        self.monitor_only = monitor_only;
+        self.reset();
+    }
+
+    fn triggered_by<'a>(&self, s: &'a Session, t: &Track, rolling: bool) -> Option<&'a Track> {
+        let Some(MidiFrom::Plugins(src)) = t.midi_from else { return None };
+        let heard = t.instrument.is_some() && !t.inactive && !t.is_frozen() && listens_midi(s, t);
+        s.track(src).filter(|src| heard && rolling && s.edit.delay_compensation && src.id != t.id && !src.inactive)
     }
 
     pub fn sync(&mut self, s: &Session) {
@@ -825,15 +885,15 @@ impl MixEngine {
         }
         self.midi_routed.clear();
         self.midi_routed_at.clear();
+        self.feeds.clear();
         for t in s.tracks.iter().filter(|t| t.kind.is_midi() && !t.inactive) {
             let Some(from) = t.midi_from else { continue };
-            let listening =
-                t.mixer.record_arm || t.mixer.input_monitor || (s.edit.flag("options.midi_thru") && s.edit.selected_tracks.contains(&t.id));
-            let Some(src) = s.track(from.track()).filter(|_| listening) else { continue };
+            let Some(src) = s.track(from.track()).filter(|_| listens_midi(s, t)) else { continue };
+            let triggered = self.triggered_by(s, t, !self.monitor_only || self.priming).is_some();
             let routed = &mut self.midi_routed;
             let routed_at = &mut self.midi_routed_at;
             let mut push = |off: usize, m: [u8; 3], at: Samples| {
-                if routed.len() < routed.capacity() {
+                if !triggered && routed.len() < routed.capacity() {
                     routed.push((t.id, off.min(frames.saturating_sub(1)), m));
                 }
                 if routed_at.len() < routed_at.capacity() {
@@ -856,10 +916,33 @@ impl MixEngine {
                     for (k, &(off, m)) in st.midi_out.iter().enumerate() {
                         let lat = input_lat.saturating_add(st.midi_lat.get(k).copied().unwrap_or(0));
                         push(off, m, st.midi_pos.saturating_add(off as i64).saturating_sub(lat as i64));
+                        if triggered && self.midi_wait.len() < self.midi_wait.capacity() {
+                            let rest = st.latency.saturating_sub(st.midi_lat.get(k).copied().unwrap_or(0));
+                            self.midi_wait.push((st.midi_clock + (off + self.max_block + rest) as u64, t.id, m));
+                        }
+                    }
+                    if triggered {
+                        self.feeds.push((t.id, input_lat.saturating_add(st.latency).saturating_add(self.max_block)));
                     }
                 }
             }
         }
+        let (now, end) = (self.clock, self.clock + frames as u64);
+        self.clock = end;
+        let routed = &mut self.midi_routed;
+        self.midi_wait.retain(|&(at, t, m)| {
+            if at < end && routed.len() < routed.capacity() {
+                routed.push((t, at.saturating_sub(now) as usize, m));
+            }
+            at >= end
+        });
+        for (i, st) in work.iter_mut() {
+            let id = s.tracks.get(*i).map(|t| t.id);
+            st.feed_latency = self.feeds.iter().find(|f| Some(f.0) == id).map_or(0, |f| f.1);
+            st.midi_clock = now;
+            st.arrival = 0;
+        }
+        self.strips.values_mut().for_each(|st| st.midi_clock = now);
         let n_free = order_keyed(s, &mut work);
         let busses = std::mem::take(&mut self.busses);
         let live_in = LiveInput {
@@ -898,8 +981,9 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let lmax_t = if pdc { work.iter().filter(|(_, st)| st.feed_latency == 0).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
         self.pdc = pdc;
+        self.printing = self.recording && s.tracks.iter().any(|t| prints_bus(t) && t.mixer.record_arm);
         self.track_latency = lmax_t;
         self.arrive.clear();
         self.aux_out.clear();
@@ -915,21 +999,29 @@ impl MixEngine {
                     _ => {}
                 }
             }
-            for (i, _) in work.iter() {
+            for (i, st) in work.iter() {
                 let Some(t) = s.tracks.get(*i) else { continue };
-                if t.mixer.record_arm || t.mixer.input_monitor {
+                let leaves = if st.feed_latency > 0 { st.latency } else { lmax_t };
+                if st.feed_latency > 0 {
+                    self.aux_out.insert(t.id, leaves);
+                }
+                if self.played_live(t) {
                     continue;
                 }
-                note(&mut self.arrive, &mut main_at, &t.mixer.output, lmax_t);
+                for b in t.instrument.iter().filter(|i| i.multi_out).flat_map(|i| &i.outputs) {
+                    note(&mut self.arrive, &mut main_at, &Route::Bus(*b), leaves);
+                }
+                note(&mut self.arrive, &mut main_at, &t.mixer.output, leaves);
                 for snd in t.mixer.sends.iter().flatten() {
-                    note(&mut self.arrive, &mut main_at, &snd.target, lmax_t);
+                    note(&mut self.arrive, &mut main_at, &snd.target, leaves);
                 }
             }
             let auxes: Vec<&Track> = order.iter().filter_map(|&i| s.tracks.get(i)).filter(|t| live(t) && is_aux(t)).collect();
-            for _ in 0..4 {
+            for _ in 0..auxes.len().clamp(1, 16) {
                 let mut changed = false;
                 for t in &auxes {
                     let input = match &t.mixer.input {
+                        _ if t.is_frozen() || (t.kind == TrackKind::Audio && !self.hears_bus(t)) => 0,
                         Route::Bus(b) => self.arrive.get(b).copied().unwrap_or(lmax_t),
                         _ => lmax_t,
                     };
@@ -948,10 +1040,11 @@ impl MixEngine {
         self.main_arrive = main_at;
         self.master_latency = lmax_m;
         self.latency = main_at + lmax_m;
+        let (offline, printing, monitor_only, recording) = (self.offline, self.printing, self.monitor_only, self.recording);
+        let live_now = move |t: &Track| played_live(t, offline, printing, monitor_only, recording);
         let align = |t: &Track, st: &mut Strip| {
             let ch = st.buf.len();
-            let is_monitored = t.mixer.record_arm || t.mixer.input_monitor;
-            let align_delay = if pdc && !is_monitored { lmax_t.saturating_sub(st.latency) } else { 0 };
+            let align_delay = if pdc && !live_now(t) && st.feed_latency == 0 { lmax_t.saturating_sub(st.latency) } else { 0 };
             st.align.set(align_delay, ch);
             st.align.process(&mut st.buf, frames);
             if st.tap || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
@@ -959,8 +1052,11 @@ impl MixEngine {
                 st.align_pre.process(&mut st.pre, frames);
             }
         };
-        let extra_delay =
-            |t: &Track, st: &Strip| if pdc && !(t.mixer.record_arm || t.mixer.input_monitor) { lmax_t.saturating_sub(st.latency) } else { 0 };
+        let extra_delay = |t: &Track, st: &Strip| match st.feed_latency {
+            0 if !pdc || live_now(t) => 0,
+            0 => lmax_t.saturating_sub(st.inst_latency),
+            _ => st.latency.saturating_sub(st.inst_latency),
+        };
         for (i, st) in work.iter_mut().take(n_free) {
             if let Some(t) = s.tracks.get(*i) {
                 align(t, st);
@@ -1006,6 +1102,7 @@ impl MixEngine {
                     if st.scratch.len() < self.max_block {
                         st.scratch.resize(self.max_block, 0.0);
                     }
+                    st.arrival = self.aux_out.get(&t.id).copied().unwrap_or(0).saturating_sub(st.latency);
                     batch.push((i, st));
                 }
             }
@@ -1036,7 +1133,7 @@ impl MixEngine {
         self.aux_waves = waves;
         self.order = order;
         self.solo_kept = kept;
-        let transport = transport_at(s, pos, !self.monitor_only, self.recording);
+        let mut late = self.main_arrive;
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
             if let Some(strip) = self.strips.get_mut(&t.id) {
                 let v0 = volume_db_at(t, pos);
@@ -1064,7 +1161,8 @@ impl MixEngine {
                         && !slot.failed
                     {
                         apply_params(slot, ins, t, i, pos);
-                        slot.plugin.set_transport(&transport);
+                        slot.plugin.set_transport(&transport_at(s, heard_at(s, pos, late), !self.monitor_only, self.recording));
+                        late = late.saturating_add(slot.plugin.latency());
                         let t0 = std::time::Instant::now();
                         let auto_off = auto_bypassed(t, i, pos);
                         if auto_off {
@@ -1112,7 +1210,19 @@ impl MixEngine {
             }
         }
         if self.metronome && !self.monitor_only && s.edit.click && (!s.edit.flag("click.only_during_record") || self.recording) {
-            click::render(s, pos, frames, &mut self.main);
+            let (ch, mb) = (self.main.len(), self.max_block);
+            if self.click.len() != ch {
+                self.click = vec![vec![0.0; mb]; ch];
+            }
+            for c in &mut self.click {
+                c.iter_mut().take(frames).for_each(|x| *x = 0.0);
+            }
+            click::render(s, pos, frames, &mut self.click);
+            self.click_delay.set(self.latency, ch);
+            self.click_delay.process(&mut self.click, frames);
+            for (d, c) in self.main.iter_mut().zip(&self.click) {
+                d.iter_mut().zip(c).take(frames).for_each(|(x, y)| *x += *y);
+            }
         }
         let main_offset = self.main_offset;
         for (c, o) in out.iter_mut().enumerate() {
@@ -1207,6 +1317,28 @@ impl MixEngine {
             }
         }
     }
+
+    fn played_live(&self, t: &Track) -> bool {
+        played_live(t, self.offline, self.printing, self.monitor_only, self.recording)
+    }
+
+    fn hears_bus(&self, t: &Track) -> bool {
+        matches!(t.mixer.input, Route::Bus(_)) && takes_input(t, self.monitor_only, self.recording)
+    }
+
+    pub fn bus_input(&self, t: &Track, frames: usize, out: &mut Vec<Vec<f32>>) -> usize {
+        out.resize_with(t.channels(), Vec::new);
+        for c in out.iter_mut() {
+            c.clear();
+            c.resize(frames, 0.0);
+        }
+        bus_into(t, out, &self.busses, frames);
+        match &t.mixer.input {
+            Route::Bus(b) if self.pdc => self.bus_latency(*b),
+            _ => 0,
+        }
+    }
+
     fn bus_latency(&self, bus: BusId) -> usize {
         self.arrive.get(&bus).copied().unwrap_or(self.track_latency)
     }
@@ -1214,9 +1346,9 @@ impl MixEngine {
     fn departure(&self, t: &Track) -> Option<usize> {
         if !self.pdc {
             None
-        } else if reads_bus(t) {
+        } else if reads_bus(t) || self.feeds.iter().any(|f| f.0 == t.id) {
             self.aux_out.get(&t.id).copied()
-        } else if t.mixer.record_arm || t.mixer.input_monitor {
+        } else if self.played_live(t) {
             None
         } else {
             Some(self.track_latency)
@@ -1430,12 +1562,10 @@ fn process_strip(
                 render_clip(s, c, pos, frames, &mut strip.buf, &mut strip.scratch);
             }
         }
-        TrackKind::Audio
-            if matches!(t.mixer.input, Route::Bus(_)) && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording))) =>
-        {
-            bus_input(t, strip, busses, frames);
+        TrackKind::Audio if matches!(t.mixer.input, Route::Bus(_)) && takes_input(t, live.monitor_only, live.recording) => {
+            bus_into(t, &mut strip.buf, busses, frames);
         }
-        TrackKind::Audio if !live.input.is_empty() && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording))) => {
+        TrackKind::Audio if !live.input.is_empty() && takes_input(t, live.monitor_only, live.recording) => {
             hardware_input(s, t, strip, live, frames);
         }
         TrackKind::Audio if live.monitor_only => {}
@@ -1470,11 +1600,10 @@ fn process_strip(
         }
         TrackKind::Aux if matches!(t.mixer.input, Route::Hardware(_)) => hardware_input(s, t, strip, live, frames),
         TrackKind::Aux | TrackKind::Folder => {
-            bus_input(t, strip, busses, frames);
+            bus_into(t, &mut strip.buf, busses, frames);
         }
         TrackKind::Instrument | TrackKind::Midi => {
-            let is_selected = s.edit.selected_tracks.contains(&t.id);
-            let midi_target = t.mixer.record_arm || t.mixer.input_monitor || (s.edit.flag("options.midi_thru") && is_selected);
+            let midi_target = listens_midi(s, t);
 
             if live.monitor_only
                 && !midi_target
@@ -1559,7 +1688,8 @@ fn process_strip(
                     }
                 }
                 inst.plugin.take_midi_out(&mut strip.midi_out);
-                strip.midi_lat.resize(strip.midi_out.len(), 0);
+                let inst_latency = strip.feed_latency.saturating_add(inst.plugin.latency());
+                strip.midi_lat.resize(strip.midi_out.len(), inst_latency);
                 if contain_failure(inst, &mut strip.buf, frames) {
                     strip.failures.record(INSTRUMENT_SLOT);
                 }
@@ -1580,7 +1710,8 @@ fn process_strip(
         strip.heat_peak = strip.heat.process(&mut strip.buf, frames, s.heat.drive_step(), s.heat.tone_step(), sr);
     }
     let mut gr = 0.0f32;
-    let mut latency = 0usize;
+    strip.inst_latency = instrument_latency(strip);
+    let mut latency = strip.inst_latency;
     let mut waited = false;
     let key_src = keys.unwrap_or(busses);
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
@@ -1589,7 +1720,6 @@ fn process_strip(
             continue;
         }
         apply_params(slot, ins, t, i, pos);
-        slot.plugin.set_transport(&transport);
         let keyed = ins.keyed_bus();
         if keyed.is_some() && !waited && keys.is_some() {
             waited = true;
@@ -1598,6 +1728,8 @@ fn process_strip(
             strip.key_wait.process(&mut strip.buf, frames);
             latency = latency.saturating_add(strip.key_wait_len);
         }
+        let late = strip.arrival.saturating_add(latency);
+        slot.plugin.set_transport(&transport_at(s, heard_at(s, pos, late), !live.monitor_only, live.recording));
         let mut key = keyed.and_then(|b| key_src.get(&b)).map(|k| k.buf.as_slice());
         let lag = if keys.is_some() { strip.key_lags.get(i).copied().unwrap_or(0) } else { 0 };
         if lag > 0
@@ -1823,7 +1955,7 @@ fn structure_fingerprint(s: &Session) -> usize {
         t.mixer.input.hash(&mut h);
         t.mixer.output.hash(&mut h);
         for i in &t.mixer.inserts {
-            i.as_ref().map(|x| (x.plugin.as_str(), x.multi_mono, x.multi_out, &x.outputs)).hash(&mut h);
+            i.as_ref().map(|x| (x.plugin.as_str(), x.multi_mono, x.multi_out, x.no_ara, &x.outputs)).hash(&mut h);
         }
         for snd in t.mixer.sends.iter().flatten() {
             snd.target.hash(&mut h);
@@ -1916,8 +2048,13 @@ fn strip_format(t: &Track, n: usize) -> ChannelFormat {
     if t.format.channels().min(MAX_CHANNELS) == n { t.format } else { ChannelFormat::for_channels(n) }
 }
 
+fn instrument_latency(strip: &Strip) -> usize {
+    let own = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
+    own.saturating_add(strip.feed_latency).min(MAX_LATENCY)
+}
+
 fn plan_keys(t: &Track, strip: &mut Strip, pos: Samples, key_latency: &HashMap<BusId, usize>) {
-    let mut acc = 0usize;
+    let mut acc = instrument_latency(strip);
     let mut keyed: Vec<(usize, usize, usize)> = Vec::new();
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
@@ -2042,6 +2179,23 @@ fn reads_bus(t: &Track) -> bool {
     matches!(t.kind, TrackKind::Aux | TrackKind::Folder) || (t.kind == TrackKind::Audio && matches!(t.mixer.input, Route::Bus(_)))
 }
 
+pub fn prints_bus(t: &Track) -> bool {
+    t.kind == TrackKind::Audio && !t.inactive && matches!(t.mixer.input, Route::Bus(_))
+}
+
+fn listens_midi(s: &Session, t: &Track) -> bool {
+    t.mixer.record_arm || t.mixer.input_monitor || (s.edit.flag("options.midi_thru") && s.edit.selected_tracks.contains(&t.id))
+}
+
+fn takes_input(t: &Track, monitor_only: bool, recording: bool) -> bool {
+    t.mixer.input_monitor || (t.mixer.record_arm && (monitor_only || recording))
+}
+
+fn played_live(t: &Track, offline: bool, printing: bool, monitor_only: bool, recording: bool) -> bool {
+    let follows = t.kind.is_midi() && (printing || (t.midi_from.is_some() && !monitor_only));
+    !offline && !follows && takes_input(t, monitor_only, recording)
+}
+
 fn writes_bus(t: &Track, b: BusId) -> bool {
     let to = |r: &Route| *r == Route::Bus(b);
     to(&t.mixer.output)
@@ -2081,10 +2235,10 @@ fn aux_waves(s: &Session, order: &[usize]) -> Vec<(usize, usize)> {
     out
 }
 
-fn bus_input(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, frames: usize) {
+fn bus_into(t: &Track, out: &mut [Vec<f32>], busses: &HashMap<BusId, BusBuf>, frames: usize) {
     let Route::Bus(b) = &t.mixer.input else { return };
     let Some(src) = busses.get(b) else { return };
-    let (ns, nd) = (src.buf.len(), strip.buf.len());
+    let (ns, nd) = (src.buf.len(), out.len());
     let dst_fmt = strip_format(t, nd);
     let m = if src.fmt == dst_fmt && ns == nd {
         identity_matrix(ns)
@@ -2097,7 +2251,7 @@ fn bus_input(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, fram
         let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
         build_matrix(src.fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3)
     };
-    apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
+    apply_matrix(&src.buf, frames, out, &m, 1.0);
 }
 
 fn processing_order(s: &Session) -> Vec<usize> {
@@ -2467,6 +2621,28 @@ pub fn ara_select_clips(clips: &[openpt_model::ClipId]) {
     let _ = clips;
 }
 
+pub fn ara_take_edited() -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        openpt_vst3_host::ara_take_edited()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+pub fn ara_crashed() -> Vec<String> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        openpt_vst3_host::ara_crashed_documents()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        Vec::new()
+    }
+}
+
 pub fn ara_bindings() -> Vec<(TrackId, String)> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
@@ -2582,7 +2758,7 @@ fn note_insert_latency(t: &Track, strip: &mut Strip, pos: Samples) {
     let mut latency = 0usize;
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
-        if !ins.active || ins.bypass {
+        if !ins.active || ins.bypass || slot.failed {
             continue;
         }
         apply_params(slot, ins, t, i, pos);
@@ -2679,6 +2855,10 @@ fn apply_values(slot: &mut PluginSlot, ins: &openpt_model::Insert, value: impl F
             *last = val;
         }
     }
+}
+
+fn heard_at(s: &Session, pos: Samples, late: usize) -> Samples {
+    if s.edit.delay_compensation { pos.saturating_sub(late as i64) } else { pos }
 }
 
 fn transport_at(s: &Session, pos: Samples, playing: bool, recording: bool) -> Transport {
@@ -3096,6 +3276,8 @@ impl RangeRender {
 
     pub fn with_engine(mut eng: Box<MixEngine>, s: &Session, bus: Option<BusId>, range: Range) -> Self {
         eng.reset();
+        eng.offline = true;
+        eng.prime(s, range.start);
         let nch = source_channels(s, bus);
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
@@ -3215,6 +3397,15 @@ pub fn feeding_tracks(s: &Session, track: TrackId) -> Vec<TrackId> {
     let mut out: Vec<TrackId> = Vec::new();
     let mut todo = vec![track];
     while let Some(t) = todo.pop() {
+        if let Some(tr) = s.track(t)
+            && let Some(from) = tr.midi_from.filter(|_| listens_midi(s, tr)).map(|f| f.track())
+            && from != track
+            && s.track(from).is_some()
+            && !out.contains(&from)
+        {
+            out.push(from);
+            todo.push(from);
+        }
         let Some(tr) = s.track(t).filter(|tr| tr.kind == TrackKind::Aux) else { continue };
         let Route::Bus(b) = tr.mixer.input else { continue };
         if busses.contains(&b) {

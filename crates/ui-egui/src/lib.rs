@@ -254,6 +254,7 @@ impl Default for UiState {
 #[derive(Default)]
 pub struct Services {
     pub pick_open: Option<Box<dyn Fn(&str, &[&str]) -> Option<String>>>,
+    pub pick_audio: Option<Box<dyn Fn() -> Vec<String>>>,
     pub pick_save: Option<Box<dyn Fn(&str, &str) -> Option<String>>>,
     pub pick_folder: Option<Box<dyn Fn(&str) -> Option<String>>>,
 }
@@ -410,6 +411,7 @@ pub struct SoundApp {
     play_sel: Option<Range>,
     pub(crate) grab_anchor: Option<(Range, Range)>,
     pub recorder: Option<openpt_playback::record::Recorder>,
+    pub printer: Option<openpt_playback::record::PrintRecorder>,
     pub midi_recorder: Option<openpt_playback::midi::MidiRecorder>,
     pub midi_manager: Option<openpt_playback::midi::MidiManager>,
     record_start: Samples,
@@ -425,9 +427,12 @@ pub struct SoundApp {
     autosaver: Option<openpt_engine::autosave::Autosaver>,
     autosaved_rev: u64,
     pub leftovers: Vec<openpt_engine::autosave::Leftover>,
+    pub autosave_history: Option<Vec<openpt_engine::autosave::Leftover>>,
     panic_rev: u64,
     pub preset_dir: Option<std::path::PathBuf>,
     preset_cache: HashMap<String, (std::time::Instant, Vec<String>)>,
+    reopen_editor: Option<(TrackId, usize)>,
+    ara_edited_at: Option<std::time::Instant>,
     last_autosave: Option<std::time::Instant>,
     pub dialogs: dialogs::Dialogs,
     pub meters: HashMap<TrackId, MeterDisplay>,
@@ -515,6 +520,7 @@ impl SoundApp {
             play_sel: None,
             grab_anchor: None,
             recorder: None,
+            printer: None,
             midi_recorder: None,
             record_start: 0,
             punch: None,
@@ -529,9 +535,12 @@ impl SoundApp {
             autosaver: None,
             autosaved_rev: 0,
             leftovers: Vec::new(),
+            autosave_history: None,
             panic_rev: 0,
             preset_dir: None,
             preset_cache: HashMap::new(),
+            reopen_editor: None,
+            ara_edited_at: None,
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),
             meters: HashMap::new(),
@@ -621,14 +630,25 @@ impl SoundApp {
                 return Ok(out);
             }
         }
-        if id.starts_with("session.save") || id.starts_with("file.bounce") {
+        if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "mix.insert_ara" {
             self.capture_plugin_states();
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         match self.engine.execute(id, &params) {
             Ok(v) => {
+                if replacing && let Some(w) = &self.autosaver {
+                    w.keep();
+                }
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);
+                }
+                let lost = if id.starts_with("session.save") { openpt_mix::ara_crashed() } else { Vec::new() };
+                if !lost.is_empty() {
+                    self.ui.status = format!(
+                        "{}: {}",
+                        lost.join(", "),
+                        t!("crashed while saving. The session is saved, but not this plug-in's latest ARA edits.")
+                    );
                 }
                 if id == "app.quit" {
                     self.quit_requested = true;
@@ -804,7 +824,10 @@ impl SoundApp {
     }
 
     fn plan_recording(&mut self, takes: Vec<openpt_engine::io::Take>, pass: Option<Samples>) {
-        let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
+        let rate = match (&self.recorder, &self.printer) {
+            (_, Some(p)) if takes.len() == p.taps().len() => p.sample_rate,
+            (r, _) => r.as_ref().map_or(0, |r| r.sample_rate),
+        };
         self.take_plan = Some(openpt_engine::io::Recording { start: self.record_start, pass, punch: self.punch, rate, takes, skip: 0 });
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -816,19 +839,31 @@ impl SoundApp {
         let unsaved_dir = self.autosave_dir.as_ref().map_or_else(std::env::temp_dir, |d| d.join(name));
         let midi_tracks = openpt_engine::io::plan_midi_takes(&self.engine);
         let plan = if let Some(r) = &mut self.recorder { openpt_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels) } else { Vec::new() };
-        if plan.is_empty() && midi_tracks.is_empty() {
+        let prints = openpt_engine::io::plan_prints(&self.engine, &unsaved_dir);
+        if plan.is_empty() && prints.is_empty() && midi_tracks.is_empty() {
             let has_armed_audio = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && t.kind == openpt_model::TrackKind::Audio);
             if has_armed_audio && self.recorder.is_none() {
                 return Err("no audio input device".into());
             }
             return Err("no track is record-enabled".into());
         }
-        let takes: Vec<openpt_engine::io::Take> =
+        let mut takes: Vec<openpt_engine::io::Take> =
             plan.iter().map(|(track, inputs, path)| openpt_engine::io::Take { track: *track, path: path.clone(), channels: inputs.len() }).collect();
+        takes.extend(prints.iter().map(|(track, channels, path)| openpt_engine::io::Take { track: *track, path: path.clone(), channels: *channels }));
+        self.printer = if prints.is_empty() {
+            None
+        } else {
+            Some(openpt_playback::record::PrintRecorder::start(prints, self.engine.session().sample_rate.hz())?)
+        };
         if !plan.is_empty()
             && let Some(r) = &mut self.recorder
+            && let Err(e) = r.arm(plan)
         {
-            r.arm(plan)?;
+            self.printer = None;
+            return Err(e);
+        }
+        if let Some(p) = &self.player {
+            p.set_prints(self.printer.as_ref().map(openpt_playback::record::PrintRecorder::taps).unwrap_or_default());
         }
         if !midi_tracks.is_empty()
             && let Some(player) = &self.player
@@ -1099,6 +1134,15 @@ impl SoundApp {
     }
 
     fn sync_editor_headers(&mut self, ctx: &egui::Context) {
+        if let (Some((t, slot)), Some(p)) = (self.reopen_editor, &self.player)
+            && !p.editor_open(t, slot)
+            && p.has_editor(t, slot)
+        {
+            self.reopen_editor = None;
+            if let Err(e) = p.open_editor(t, slot) {
+                self.ui.status = e;
+            }
+        }
         if !self.player.as_ref().is_some_and(Player::any_editor_open) {
             return;
         }
@@ -1127,6 +1171,7 @@ impl SoundApp {
                 key_listen: ins.key_listen,
                 automated: self.automated_params(tid, slot, info).into_iter().map(|p| p.name.to_string()).collect(),
                 last_touched: self.last_touched(tid, slot, info).map(|p| p.name.to_string()),
+                ara: (ins.no_ara || openpt_mix::speaks_ara(&ins.plugin)).then_some(!ins.no_ara),
             };
             let Some(p) = &self.player else { return };
             p.set_editor_header(tid, slot, &header);
@@ -1149,6 +1194,11 @@ impl SoundApp {
             match a {
                 A::Bypass => {
                     let _ = self.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
+                }
+                A::Ara => {
+                    if self.run("mix.insert_ara", json!({"track": tid.0, "slot": slot})).is_ok() {
+                        self.reopen_editor = Some((tid, slot));
+                    }
                 }
                 A::Preset(None) => panels::recall_preset(self, tid, slot, info, None),
                 A::Preset(Some(_)) | A::PrevPreset | A::NextPreset => {
@@ -1200,7 +1250,12 @@ impl SoundApp {
         }
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
-        self.autosave_to(&dir);
+        self.capture_ara_edits();
+        if self.autosave_to(&dir)
+            && let Some(w) = &self.autosaver
+        {
+            w.keep();
+        }
     }
 
     fn autosave_changes(&mut self) {
@@ -1215,6 +1270,23 @@ impl SoundApp {
             self.release_autosave(false);
         } else if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
+        }
+    }
+
+    fn notice_ara_edits(&mut self) {
+        let edited = openpt_mix::ara_take_edited();
+        if edited && self.player.as_ref().is_some_and(Player::any_editor_open) {
+            self.ara_edited_at = Some(std::time::Instant::now());
+        }
+        if self.ara_edited_at.is_some_and(|at| at.elapsed().as_secs() >= 2) && !self.engine.transport.recording {
+            self.ara_edited_at = None;
+            self.capture_ara_edits();
+        }
+    }
+
+    fn capture_ara_edits(&mut self) {
+        if !openpt_mix::ara_bindings().is_empty() {
+            openpt_engine::io::store_ara_edits(self.engine.session_mut());
         }
     }
 
@@ -1252,7 +1324,13 @@ impl SoundApp {
         let keep = self.engine.is_dirty() && (recording || !self.quit_requested);
         if keep {
             self.capture_plugin_states();
+            self.capture_ara_edits();
             self.write_autosave();
+        } else if self.engine.is_dirty()
+            && self.write_autosave()
+            && let Some(w) = &self.autosaver
+        {
+            w.keep();
         }
         self.release_autosave(keep);
         if let Some(w) = &self.autosaver {
@@ -1281,7 +1359,7 @@ impl SoundApp {
         self.close_autosave();
         match openpt_engine::autosave::recover(&mut self.engine, left) {
             Ok(missing) => {
-                if self.write_autosave() {
+                if self.write_autosave() && self.autosave_dir.as_deref() == left.dir.parent() {
                     openpt_engine::autosave::discard(left);
                 }
                 self.ui.status = match missing.len() {
@@ -1422,6 +1500,11 @@ impl SoundApp {
             mr.poll(self.engine.session());
         }
         let recording = self.engine.transport.recording;
+        if let Some(Trouble::Disk(what)) = self.printer.as_ref().and_then(openpt_playback::record::PrintRecorder::trouble) {
+            self.stop_play();
+            self.ui.status = format!("Recording stopped: {what}. The take is kept up to there. Check the disk, then record again.");
+            return;
+        }
         let Some(r) = &mut self.recorder else { return };
         let Some(trouble) = r.trouble() else {
             let lost = r.lost_ms();
@@ -1482,13 +1565,18 @@ impl SoundApp {
                 }
             }
         }
+        let (print_start, (prints, lost)) = self.printer.take().map(|mut p| p.finish()).unwrap_or_default();
+        if let Some(p) = &self.player {
+            p.set_prints(Vec::new());
+        }
+        problem = problem.or(lost);
         let midi_takes = self.midi_recorder.take().map(|mut r| r.finish(self.engine.session(), pos)).unwrap_or_default();
         if std::mem::take(&mut self.discard_take) {
             self.punch = None;
             self.ui.status = t!("Take discarded").into();
             return;
         }
-        let tracks = audio_takes.len().max(1);
+        let tracks = (audio_takes.len() + prints.len()).max(1);
         let plan = plan.unwrap_or_else(|| openpt_engine::io::Recording {
             start: self.record_start,
             pass: None,
@@ -1511,6 +1599,12 @@ impl SoundApp {
                 openpt_engine::io::align_take(plan.start, None, None, rate, offset)
             };
             audio_ids = openpt_engine::io::place_recording(&mut self.engine, &plan, audio_takes);
+        }
+        if !prints.is_empty() {
+            let at = print_start.unwrap_or(plan.start);
+            let skip = (plan.start - at).max(0);
+            let plan = openpt_engine::io::Recording { start: plan.start.max(at), skip, ..plan.clone() };
+            audio_ids.extend(openpt_engine::io::place_recording(&mut self.engine, &plan, prints));
         }
         let mut midi_ids = Vec::new();
         if !midi_takes.is_empty() {
@@ -1850,6 +1944,7 @@ impl SoundApp {
         midi_learn::run(self, ctx);
         self.follow_selection_while_playing(ctx);
         self.ara_requests();
+        self.notice_ara_edits();
         self.note_recent_session();
         self.apply_editor_edits();
         let press = ctx.input(|i| {

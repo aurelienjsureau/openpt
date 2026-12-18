@@ -3,7 +3,47 @@ use crate::theme::{Tokens, bold};
 use crate::widgets::FitScreen;
 use egui::{Align2, vec2};
 
+fn show_history(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(list) = app.autosave_history.clone() else { return };
+    let mut open = true;
+    let mut chosen = None;
+    egui::Window::new(egui::RichText::new(t!("Recover Autosave")).font(bold(13.0)))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
+        .fit_screen(ctx)
+        .show(ctx, |ui| {
+            if list.is_empty() {
+                ui.label(t!("No autosave has been kept yet."));
+                return;
+            }
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                egui::Grid::new("autosave_history").num_columns(3).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
+                    for left in &list {
+                        ui.label(&left.name).on_hover_text(left.origin.as_deref().unwrap_or_default());
+                        ui.label(left.saved.elapsed().map_or_else(|_| "recently".into(), |d| ago(d.as_secs())));
+                        let button = egui::Button::new(t!("Recover"));
+                        if ui.add_enabled(!app.engine.transport.recording, button).on_disabled_hover_text(t!("Stop recording first")).clicked() {
+                            chosen = Some(left.clone());
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    if !open || chosen.is_some() {
+        app.autosave_history = None;
+    }
+    if let Some(left) = chosen
+        && !crate::bounce::refuses_session_switch(app)
+    {
+        app.recover(&left);
+    }
+}
+
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    show_history(app, ctx);
     let Some(left) = app.leftovers.first().cloned() else { return };
     let mut open = true;
     let mut recover = None;
@@ -33,7 +73,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     match recover {
         Some(true) => app.recover(&left),
-        Some(false) => openpt_engine::autosave::discard(&left),
+        Some(false) => openpt_engine::autosave::set_aside(&left.dir),
         None => {}
     }
 }

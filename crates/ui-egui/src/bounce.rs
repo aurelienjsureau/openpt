@@ -46,6 +46,9 @@ fn lend_for_render(app: &SoundApp, session: &Arc<openpt_model::Session>) -> Opti
     eng.monitor_only = false;
     eng.recording = false;
     eng.metronome = false;
+    eng.offline = true;
+    eng.input.clear();
+    eng.midi_input.clear();
     eng.set_taps(Vec::new());
     Some(eng)
 }
@@ -54,6 +57,7 @@ fn give_back(app: &SoundApp, mut eng: Box<openpt_mix::MixEngine>) {
     eng.set_taps(Vec::new());
     eng.reset();
     eng.metronome = true;
+    eng.offline = false;
     if let Some(p) = &app.player {
         p.return_engine(eng);
     }
@@ -389,6 +393,7 @@ pub fn start_live_commit(app: &mut SoundApp, tracks: Vec<openpt_model::TrackId>,
     eng.set_taps(tracks.clone());
     let mut unsoloed = (*session).clone();
     unsoloed.tracks.iter_mut().for_each(|t| t.mixer.solo = false);
+    eng.prime(&unsoloed, 0);
     let taps = tracks.iter().map(|t| (*t, Vec::new(), 0)).collect();
     let scratch = vec![vec![0.0f32; eng.max_block()]; openpt_mix::main_channels(&session)];
     let stop = end + session.sample_rate.samples(1.0);

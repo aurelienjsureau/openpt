@@ -1,7 +1,8 @@
 use crate::ara_sys as a;
-use openpt_dsp::{AraClip, AraTrack, SampleSource};
+use openpt_dsp::{AraClip, AraTrack, SampleBuffer, SampleSource};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[repr(C)]
@@ -42,6 +43,7 @@ pub enum PlaybackRequest {
     EnableCycle(bool),
 }
 
+static EDITED: AtomicBool = AtomicBool::new(false);
 static REQUESTS: Mutex<Vec<PlaybackRequest>> = Mutex::new(Vec::new());
 
 pub fn take_playback_requests() -> Vec<PlaybackRequest> {
@@ -111,14 +113,18 @@ struct Doc {
     archive_id: a::ARAPersistentID,
     context: a::ARAMusicalContextRef,
     sources: HashMap<(u64, usize), Box<Source>>,
-    tracks: HashMap<u64, Sequence>,
+    tracks: HashMap<(u64, u64), Sequence>,
     name: String,
     restore: Option<Vec<u8>>,
+    kept: Option<Vec<u8>>,
+    crashed: bool,
+    one_region: bool,
     _host: Box<a::ARADocumentControllerHostInstance>,
 }
 
 unsafe impl Send for Doc {}
 
+static INSTANCES: AtomicU64 = AtomicU64::new(0);
 static DOCS: Mutex<Vec<(String, Doc)>> = Mutex::new(Vec::new());
 static STARTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -126,6 +132,7 @@ static ASSERT: a::ARAAssertFunction = Some(on_assert);
 static PENDING: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
 
 pub fn set_pending_archives(archives: Vec<(String, Vec<u8>)>) {
+    DOCS.lock().unwrap_or_else(PoisonError::into_inner).iter_mut().for_each(|(_, d)| d.kept = None);
     *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = archives;
 }
 
@@ -322,6 +329,7 @@ unsafe extern "C" fn on_mod_changed(
     _: *const a::ARAContentTimeRange,
     _: a::ARAContentUpdateFlags,
 ) {
+    EDITED.store(true, Ordering::Relaxed);
 }
 unsafe extern "C" fn on_region_changed(
     _: a::ARAModelUpdateControllerHostRef,
@@ -330,7 +338,9 @@ unsafe extern "C" fn on_region_changed(
     _: a::ARAContentUpdateFlags,
 ) {
 }
-unsafe extern "C" fn on_doc_changed(_: a::ARAModelUpdateControllerHostRef) {}
+unsafe extern "C" fn on_doc_changed(_: a::ARAModelUpdateControllerHostRef) {
+    EDITED.store(true, Ordering::Relaxed);
+}
 
 static MODEL_UPDATE: a::ARAModelUpdateControllerInterface = a::ARAModelUpdateControllerInterface {
     structSize: std::mem::size_of::<a::ARAModelUpdateControllerInterface>(),
@@ -365,6 +375,67 @@ static PLAYBACK: a::ARAPlaybackControllerInterface = a::ARAPlaybackControllerInt
     requestSetCycleRange: Some(req_cycle),
     requestEnableCycle: Some(req_enable_cycle),
 };
+
+const ONE_REGION_FACTORIES: &[&str] = &["com.AntaresAudioTechnologies."];
+const JOINED: u64 = 1 << 63;
+
+fn join_clips(t: &AraTrack) -> AraTrack {
+    let rate = t.sample_rate.max(1.0);
+    let start = t.clips.iter().map(|c| c.start).min().unwrap_or(0);
+    let end = t.clips.iter().map(|c| c.start + c.length).max().unwrap_or(0);
+    let len = usize::try_from(end - start).unwrap_or(0);
+    let channels = t.clips.iter().map(|c| c.audio.num_channels()).max().unwrap_or(0);
+    let mut out = AraTrack { track: t.track, name: t.name.clone(), sample_rate: t.sample_rate, clips: Vec::new() };
+    if len == 0 || channels == 0 {
+        return out;
+    }
+    let mut audio = vec![vec![0.0f32; len]; channels];
+    for c in &t.clips {
+        let step = f64::from(c.audio.sample_rate()) / rate;
+        let at = usize::try_from(c.start - start).unwrap_or(0);
+        let n = usize::try_from(c.length).unwrap_or(0).min(len.saturating_sub(at));
+        let last = c.audio.num_channels().saturating_sub(1);
+        for (ch, dst) in audio.iter_mut().enumerate() {
+            let src = c.audio.channel(ch.min(last)).unwrap_or(&[]);
+            let get = |i: i64| usize::try_from(i).ok().and_then(|i| src.get(i)).copied().unwrap_or(0.0);
+            for (i, d) in dst[at..at + n].iter_mut().enumerate() {
+                let x = i as f64 * step;
+                let (whole, frac) = (x.floor(), x.fract() as f32);
+                let p = c.offset + whole as i64;
+                *d = if frac == 0.0 { get(p) } else { get(p) * (1.0 - frac) + get(p + 1) * frac };
+            }
+        }
+    }
+    out.clips.push(AraClip {
+        clip: t.clips[0].clip,
+        name: t.name.clone(),
+        source: JOINED | t.track,
+        source_name: t.name.clone(),
+        audio: Arc::new(SampleBuffer { sample_rate: rate as f32, channels: audio }),
+        offset: 0,
+        length: end - start,
+        start,
+    });
+    out
+}
+
+fn same_audio(a: &dyn SampleSource, b: &dyn SampleSource) -> bool {
+    a.num_channels() == b.num_channels() && (0..a.num_channels()).all(|c| a.channel(c) == b.channel(c))
+}
+
+fn source_properties(s: &Source) -> a::ARAAudioSourceProperties {
+    a::ARAAudioSourceProperties {
+        structSize: std::mem::size_of::<a::ARAAudioSourceProperties>(),
+        name: s._name.as_ptr(),
+        persistentID: s._id.as_ptr(),
+        sampleCount: i64::try_from(s.audio.frames()).unwrap_or(0),
+        sampleRate: f64::from(s.audio.sample_rate()),
+        channelCount: i32::try_from(s.audio.num_channels()).unwrap_or(1),
+        merits64BitSamples: 0,
+        channelArrangementDataType: a::kARAChannelArrangementUndefined,
+        channelArrangement: std::ptr::null(),
+    }
+}
 
 fn cstr(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_default()
@@ -447,6 +518,9 @@ fn document<'d>(docs: &'d mut Vec<(String, Doc)>, factory: &a::ARAFactory) -> Op
                 sources: HashMap::new(),
                 tracks: HashMap::new(),
                 restore,
+                kept: None,
+                crashed: false,
+                one_region: ONE_REGION_FACTORIES.iter().any(|f| key.starts_with(f)),
                 _host: host,
             },
         ));
@@ -459,12 +533,56 @@ impl Doc {
         unsafe { self.iface.as_ref() }
     }
 
+    fn live(&self) -> bool {
+        self.tracks.values().any(|s| !s.renderers.is_empty())
+    }
+
+    fn store(&mut self) -> Option<Vec<u8>> {
+        if self.crashed {
+            return None;
+        }
+        let i = *self.iface()?;
+        if self.tracks.values().any(|s| s.renderers.is_empty()) {
+            unsafe { (i.beginEditing?)(self.ctrl) };
+            self.drop_unused(&i);
+            unsafe { (i.endEditing?)(self.ctrl) };
+        }
+        let mut ar = Box::new(Archive { bytes: Vec::new(), id: self.archive_id });
+        let w: a::ARAArchiveWriterHostRef = std::ptr::addr_of_mut!(*ar).cast();
+        let ctrl = self.ctrl;
+        let stored = crate::ffi::guarded(|| unsafe {
+            match (i.storeObjectsToArchive, i.storeDocumentToArchive) {
+                (Some(f), _) => f(ctrl, w, std::ptr::null()) != 0,
+                (None, Some(f)) => f(ctrl, w) != 0,
+                _ => false,
+            }
+        });
+        match stored {
+            Ok(ok) => ok.then(|| std::mem::take(&mut ar.bytes)),
+            Err(code) => {
+                self.crashed = true;
+                log::error!("ARA: {} crashed while saving its edits (exception {code:#010x}); the last saved ones are kept", self.name);
+                None
+            }
+        }
+    }
+
     fn ensure_source(&mut self, c: &AraClip) -> Option<a::ARAAudioModificationRef> {
-        let skey = (c.source, c.audio.frames());
-        if let Some(s) = self.sources.get(&skey) {
+        let joined = c.source & JOINED != 0;
+        let skey = (c.source, if joined { 0 } else { c.audio.frames() });
+        let (ctrl, i) = (self.ctrl, *self.iface()?);
+        if let Some(s) = self.sources.get_mut(&skey) {
+            if joined && !same_audio(&*s.audio, &*c.audio) {
+                unsafe {
+                    (i.enableAudioSourceSamplesAccess?)(ctrl, s.araref, 0);
+                    s.audio = Arc::clone(&c.audio);
+                    (i.updateAudioSourceProperties?)(ctrl, s.araref, &source_properties(s));
+                    (i.updateAudioSourceContent?)(ctrl, s.araref, std::ptr::null(), a::kARAContentUpdateEverythingChanged as _);
+                    (i.enableAudioSourceSamplesAccess?)(ctrl, s.araref, 1);
+                }
+            }
             return Some(s.modification);
         }
-        let (ctrl, i) = (self.ctrl, *self.iface()?);
         let id = cstr(&format!("openpt.source.{}", c.source));
         let name = cstr(&c.source_name);
         let mod_id = cstr(&format!("openpt.modification.{}", c.source));
@@ -476,17 +594,7 @@ impl Doc {
             araref: std::ptr::null_mut(),
             modification: std::ptr::null_mut(),
         });
-        let props = a::ARAAudioSourceProperties {
-            structSize: std::mem::size_of::<a::ARAAudioSourceProperties>(),
-            name: src._name.as_ptr(),
-            persistentID: src._id.as_ptr(),
-            sampleCount: i64::try_from(c.audio.frames()).unwrap_or(0),
-            sampleRate: f64::from(c.audio.sample_rate()),
-            channelCount: i32::try_from(c.audio.num_channels()).unwrap_or(1),
-            merits64BitSamples: 0,
-            channelArrangementDataType: a::kARAChannelArrangementUndefined,
-            channelArrangement: std::ptr::null(),
-        };
+        let props = source_properties(&src);
         let mod_props = a::ARAAudioModificationProperties {
             structSize: std::mem::size_of::<a::ARAAudioModificationProperties>(),
             name: src._name.as_ptr(),
@@ -503,7 +611,33 @@ impl Doc {
         Some(m)
     }
 
-    fn sync(&mut self, t: &AraTrack) {
+    fn drop_unused(&mut self, i: &a::ARADocumentControllerInterface) {
+        let ctrl = self.ctrl;
+        self.tracks.retain(|_, s| {
+            if !s.renderers.is_empty() {
+                return true;
+            }
+            unsafe {
+                if let Some(f) = i.destroyPlaybackRegion {
+                    s.regions.iter().for_each(|r| f(ctrl, r.araref));
+                }
+                if let Some(f) = i.destroyRegionSequence {
+                    f(ctrl, s.araref);
+                }
+            }
+            false
+        });
+    }
+
+    fn sync(&mut self, t: &AraTrack, instance: u64) {
+        let whole;
+        let t = if self.one_region {
+            whole = join_clips(t);
+            &whole
+        } else {
+            t
+        };
+        let key_of = (t.track, instance);
         let Some(i) = self.iface().copied() else { return };
         let ctrl = self.ctrl;
         unsafe {
@@ -511,7 +645,8 @@ impl Doc {
                 f(ctrl);
             }
         }
-        if !self.tracks.contains_key(&t.track) {
+        self.drop_unused(&i);
+        if !self.tracks.contains_key(&key_of) {
             let name = cstr(&t.name);
             let props = a::ARARegionSequenceProperties {
                 structSize: std::mem::size_of::<a::ARARegionSequenceProperties>(),
@@ -521,11 +656,11 @@ impl Doc {
                 color: std::ptr::null(),
             };
             let araref = unsafe { i.createRegionSequence.map_or(std::ptr::null_mut(), |f| f(ctrl, std::ptr::null_mut(), &props)) };
-            self.tracks.insert(t.track, Sequence { araref, _name: name, regions: Vec::new(), renderers: Vec::new() });
+            self.tracks.insert(key_of, Sequence { araref, _name: name, regions: Vec::new(), renderers: Vec::new() });
         }
         let mods: Vec<Option<a::ARAAudioModificationRef>> = t.clips.iter().map(|c| self.ensure_source(c)).collect();
         let context = self.context;
-        let Some(seq) = self.tracks.get_mut(&t.track) else { return };
+        let Some(seq) = self.tracks.get_mut(&key_of) else { return };
         let rate = t.sample_rate.max(1.0);
         let key = |c: &AraClip| (c.source, c.offset, c.length, c.start);
         let (keep, gone): (Vec<Region>, Vec<Region>) =
@@ -588,7 +723,7 @@ impl Doc {
                 f(ctrl);
             }
         }
-        if let Some(seq) = self.tracks.get(&t.track) {
+        if let Some(seq) = self.tracks.get(&key_of) {
             seq.notify_selection(&[]);
         }
     }
@@ -620,7 +755,8 @@ pub(crate) unsafe fn bind(component: *mut c_void, track: &AraTrack) -> Option<Bi
         unsafe { (evt.base.release)(entry) };
         return None;
     };
-    doc.sync(track);
+    let instance = INSTANCES.fetch_add(1, Ordering::Relaxed);
+    doc.sync(&AraTrack { track: track.track, name: track.name.clone(), sample_rate: track.sample_rate, clips: Vec::new() }, instance);
     let roles = a::kARAPlaybackRendererRole | a::kARAEditorRendererRole | a::kARAEditorViewRole;
     let ext = match query(iid(0xCD9A_5913, 0xC9EB_46D7, 0x96CA_53AD, 0xD1DB_89F5)) {
         Some(e2) => {
@@ -642,26 +778,17 @@ pub(crate) unsafe fn bind(component: *mut c_void, track: &AraTrack) -> Option<Bi
         editor: (ext.editorRendererRef, ext.editorRendererInterface),
         view: (ext.editorViewRef, ext.editorViewInterface),
     };
-    if let Some(seq) = doc.tracks.get_mut(&track.track) {
-        for r in &seq.regions {
-            unsafe {
-                if let Some(pi) = rd.playback.1.as_ref().and_then(|x| x.addPlaybackRegion) {
-                    pi(rd.playback.0, r.araref);
-                }
-                if let Some(ei) = rd.editor.1.as_ref().and_then(|x| x.addPlaybackRegion) {
-                    ei(rd.editor.0, r.araref);
-                }
-            }
-        }
+    if let Some(seq) = doc.tracks.get_mut(&(track.track, instance)) {
         seq.renderers.push(rd);
-        seq.notify_selection(&[]);
     }
-    Some(Binding { factory: factory_key(factory), track: track.track, renderer: rd })
+    doc.sync(track, instance);
+    Some(Binding { factory: factory_key(factory), track: track.track, instance, renderer: rd })
 }
 
 pub struct Binding {
     factory: String,
     track: u64,
+    instance: u64,
     renderer: Renderer,
 }
 
@@ -671,7 +798,7 @@ impl Binding {
     pub fn update(&self, track: &AraTrack) {
         let mut docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, d)) = docs.iter_mut().find(|(k, _)| *k == self.factory) {
-            d.sync(track);
+            d.sync(track, self.instance);
         }
     }
 }
@@ -679,36 +806,49 @@ impl Binding {
 impl Drop for Binding {
     fn drop(&mut self) {
         let mut docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(seq) = docs.iter_mut().find(|(k, _)| *k == self.factory).and_then(|(_, d)| d.tracks.get_mut(&self.track)) {
+        let Some((_, d)) = docs.iter_mut().find(|(k, _)| *k == self.factory) else { return };
+        if d.tracks.values().map(|s| s.renderers.len()).sum::<usize>() == 1
+            && let Some(bytes) = d.store()
+        {
+            d.kept = Some(bytes);
+        }
+        if let Some(seq) = d.tracks.get_mut(&(self.track, self.instance)) {
             seq.renderers.retain(|r| r.playback.0 != self.renderer.playback.0);
         }
     }
 }
 
 pub fn store_documents() -> Vec<(String, Vec<u8>)> {
-    let docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut out = Vec::new();
-    for (k, d) in docs.iter() {
-        let Some(i) = d.iface() else { continue };
-        let mut ar = Box::new(Archive { bytes: Vec::new(), id: d.archive_id });
-        let w: a::ARAArchiveWriterHostRef = std::ptr::addr_of_mut!(*ar).cast();
-        let stored = unsafe {
-            match (i.storeObjectsToArchive, i.storeDocumentToArchive) {
-                (Some(f), _) => f(d.ctrl, w, std::ptr::null()) != 0,
-                (None, Some(f)) => f(d.ctrl, w) != 0,
-                _ => false,
-            }
-        };
-        if stored {
-            out.push((k.clone(), std::mem::take(&mut ar.bytes)));
-        }
+    for (k, d) in docs.iter_mut() {
+        let bytes = if d.live() { d.store() } else { d.kept.clone() };
+        out.extend(bytes.map(|b| (k.clone(), b)));
     }
     out
 }
 
+pub fn take_edited() -> bool {
+    let mut docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
+    for (_, d) in docs.iter_mut().filter(|(_, d)| d.live() && !d.crashed) {
+        let Some(f) = d.iface().and_then(|i| i.notifyModelUpdates) else { continue };
+        let ctrl = d.ctrl;
+        if let Err(code) = crate::ffi::guarded(|| unsafe { f(ctrl) }) {
+            d.crashed = true;
+            log::error!("ARA: {} crashed while reporting its edits (exception {code:#010x})", d.name);
+        }
+    }
+    EDITED.swap(false, Ordering::Relaxed)
+}
+
+pub fn crashed_documents() -> Vec<String> {
+    let docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
+    docs.iter().filter(|(_, d)| d.crashed && d.live()).map(|(_, d)| d.name.clone()).collect()
+}
+
 pub fn bound_tracks() -> Vec<u64> {
     let docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut t: Vec<u64> = docs.iter().flat_map(|(_, d)| d.tracks.iter().filter(|(_, s)| !s.renderers.is_empty()).map(|(k, _)| *k)).collect();
+    let mut t: Vec<u64> = docs.iter().flat_map(|(_, d)| d.tracks.iter().filter(|(_, s)| !s.renderers.is_empty()).map(|(k, _)| k.0)).collect();
     t.sort_unstable();
     t.dedup();
     t
@@ -717,8 +857,9 @@ pub fn bound_tracks() -> Vec<u64> {
 pub fn sync_track(track: &AraTrack) {
     let mut docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
     for (_, d) in docs.iter_mut() {
-        if d.tracks.contains_key(&track.track) {
-            d.sync(track);
+        let bound: Vec<u64> = d.tracks.iter().filter(|(k, s)| k.0 == track.track && !s.renderers.is_empty()).map(|(k, _)| k.1).collect();
+        for instance in bound {
+            d.sync(track, instance);
         }
     }
 }
@@ -726,7 +867,7 @@ pub fn sync_track(track: &AraTrack) {
 pub fn finish_restores() {
     let mut docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
     for (k, d) in docs.iter_mut() {
-        if d.tracks.values().all(|s| s.renderers.is_empty()) {
+        if !d.live() || d.crashed {
             continue;
         }
         let Some(bytes) = d.restore.take().or_else(|| take_pending(k)) else { continue };
@@ -738,11 +879,16 @@ pub fn finish_restores() {
             if let Some(f) = i.beginEditing {
                 f(d.ctrl);
             }
-            if restore(d.ctrl, r, std::ptr::null()) == 0 {
-                log::warn!("ARA: a plug-in could not restore its saved state");
+            match crate::ffi::guarded(|| restore(d.ctrl, r, std::ptr::null())) {
+                Ok(0) => log::warn!("ARA: a plug-in could not restore its saved state"),
+                Ok(_) => {}
+                Err(code) => {
+                    d.crashed = true;
+                    log::error!("ARA: {} crashed while reading its saved edits (exception {code:#010x})", d.name);
+                }
             }
             if let Some(f) = i.endEditing {
-                f(d.ctrl);
+                let _ = crate::ffi::guarded(|| f(d.ctrl));
             }
         }
     }
@@ -750,7 +896,11 @@ pub fn finish_restores() {
 
 pub fn bindings() -> Vec<(u64, String)> {
     let docs = DOCS.lock().unwrap_or_else(PoisonError::into_inner);
-    docs.iter().flat_map(|(_, d)| d.tracks.iter().filter(|(_, s)| !s.renderers.is_empty()).map(|(t, _)| (*t, d.name.clone()))).collect()
+    let mut out: Vec<(u64, String)> =
+        docs.iter().flat_map(|(_, d)| d.tracks.iter().filter(|(_, s)| !s.renderers.is_empty()).map(|(k, _)| (k.0, d.name.clone()))).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 pub fn select_clips(clips: &[u64]) {
@@ -759,5 +909,41 @@ pub fn select_clips(clips: &[u64]) {
         for seq in d.tracks.values().filter(|s| !s.renderers.is_empty()) {
             seq.notify_selection(clips);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(clip: u64, audio: &Arc<dyn SampleSource>, offset: i64, length: i64, start: i64) -> AraClip {
+        AraClip { clip, name: "v".into(), source: 5, source_name: "v".into(), audio: Arc::clone(audio), offset, length, start }
+    }
+
+    fn joined(clips: Vec<AraClip>) -> AraTrack {
+        join_clips(&AraTrack { track: 3, name: "Vox".into(), sample_rate: 48_000.0, clips })
+    }
+
+    #[test]
+    fn joined_clips_keep_their_places_and_gaps() {
+        let audio: Arc<dyn SampleSource> = Arc::new(SampleBuffer { sample_rate: 48_000.0, channels: vec![(1u8..=10).map(f32::from).collect()] });
+        let t = joined(vec![clip(1, &audio, 4, 3, 105), clip(2, &audio, 0, 2, 100)]);
+        assert_eq!(t.clips.len(), 1);
+        let c = &t.clips[0];
+        assert_eq!((c.start, c.offset, c.length), (100, 0, 8));
+        assert_eq!(c.audio.channel(0), Some(&[1.0, 2.0, 0.0, 0.0, 0.0, 5.0, 6.0, 7.0][..]));
+        assert!(joined(Vec::new()).clips.is_empty());
+    }
+
+    #[test]
+    fn splitting_a_clip_does_not_change_the_joined_audio() {
+        let audio: Arc<dyn SampleSource> = Arc::new(SampleBuffer { sample_rate: 48_000.0, channels: vec![(1u8..=10).map(f32::from).collect()] });
+        let whole = joined(vec![clip(1, &audio, 0, 10, 20)]);
+        let split = joined(vec![clip(1, &audio, 0, 4, 20), clip(2, &audio, 4, 6, 24)]);
+        assert!(same_audio(&*whole.clips[0].audio, &*split.clips[0].audio));
+        assert_eq!(
+            (whole.clips[0].source, whole.clips[0].start, whole.clips[0].length),
+            (split.clips[0].source, split.clips[0].start, split.clips[0].length)
+        );
     }
 }

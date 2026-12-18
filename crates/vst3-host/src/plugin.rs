@@ -166,6 +166,8 @@ impl Vst3Plugin {
 
 impl Drop for Vst3Plugin {
     fn drop(&mut self) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        drop(self.ara.take());
         crate::ffi::release_instance(&mut self.inst);
     }
 }

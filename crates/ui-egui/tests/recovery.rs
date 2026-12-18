@@ -170,3 +170,32 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     assert!(next.engine.session().track_by_name("Vocal").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn discarded_work_comes_back_from_the_file_menu() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-discard");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    drop(first);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        launch(&root),
+    );
+    h.run_steps(3);
+    h.get_by_label("Discard").click();
+    h.run_steps(3);
+    assert!(leftovers(&root).is_empty());
+    h.state_mut().run("window.autosaves", json!({})).unwrap();
+    h.run_steps(3);
+    h.get_by_label("Recover").click();
+    h.run_steps(3);
+    assert!(h.state().engine.session().track_by_name("Vocal").is_some());
+    assert_eq!(openpt_engine::autosave::history(&root).len(), 1, "recovering keeps the copy");
+    let _ = std::fs::remove_dir_all(&dir);
+}

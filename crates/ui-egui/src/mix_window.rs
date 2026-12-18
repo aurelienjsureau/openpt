@@ -941,6 +941,9 @@ fn insert_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize
     if ui.selectable_label(ins.bypass, t!("Bypass")).clicked() {
         run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
     }
+    if (ins.no_ara || openpt_mix::speaks_ara(&ins.plugin)) && ui.selectable_label(!ins.no_ara, t!("Use ARA")).clicked() {
+        run_pick(app, ui, "mix.insert_ara", json!({"track": id.0, "slot": slot}));
+    }
     if crate::plugin_ui::takes_key(&ins.plugin) {
         ui.menu_button(t!("Key Input"), |ui| {
             let busses: Vec<(u64, String)> = app.engine.session().busses.iter().map(|b| (b.id.0, b.name.clone())).collect();

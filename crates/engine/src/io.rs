@@ -962,14 +962,7 @@ pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
     write_session(e.session(), path, false).map(|(_, n, _)| n)
 }
 
-fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
-    use std::collections::{HashMap, HashSet};
-    let p = session_file(path);
-    crate::file_access::check_write(&p).map_err(EngineError::Io)?;
-    let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
-    let audio_dir = dir.join("Audio Files");
-    let mut s = session.clone();
-    let from = s.folder.clone();
+pub fn store_ara_edits(s: &mut Session) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     for (k, bytes) in openpt_vst3_host::ara_store_documents() {
         let text = openpt_model::b64::encode(&bytes);
@@ -978,6 +971,19 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             None => s.ara_archives.push((k, text)),
         }
     }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = s;
+}
+
+fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+    use std::collections::{HashMap, HashSet};
+    let p = session_file(path);
+    crate::file_access::check_write(&p).map_err(EngineError::Io)?;
+    let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+    let audio_dir = dir.join("Audio Files");
+    let mut s = session.clone();
+    let from = s.folder.clone();
+    store_ara_edits(&mut s);
     let same_dir = from.as_deref().is_some_and(|f| same_path(f, &dir));
     let mut written = 0;
     let shared_paths: Vec<bool> = {
@@ -1151,7 +1157,20 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
     Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
 }
 
+fn audio_near(path: &Path, dir: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let root = path.ancestors().nth(3)?.file_name()?;
+    if root != "Autosave" && root != "Autosave History" {
+        return None;
+    }
+    Some(dir.join("Audio Files").join(name)).filter(|p| file_found(p))
+}
+
 pub fn open_session(e: &mut Engine, path: &str) -> Result<Vec<String>> {
+    open_session_from(e, path, None)
+}
+
+pub(crate) fn open_session_from(e: &mut Engine, path: &str, home: Option<&Path>) -> Result<Vec<String>> {
     if is_ptx_path(path) {
         let (s, media) = ptx_session_media(path)?;
         let n = s.tracks.len();
@@ -1169,8 +1188,15 @@ pub fn open_session(e: &mut Engine, path: &str) -> Result<Vec<String>> {
     let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
     let mut files = DecodedFiles::new();
-    for src in &s.sources {
-        let p = if Path::new(&src.path).is_absolute() { PathBuf::from(&src.path) } else { dir.join(&src.path) };
+    for src in &mut s.sources {
+        let mut p = if Path::new(&src.path).is_absolute() { PathBuf::from(&src.path) } else { dir.join(&src.path) };
+        if !file_found(&p)
+            && let Some(near) = [Some(dir.as_path()), home].into_iter().flatten().find_map(|d| audio_near(&p, d))
+        {
+            log::info!("{} was moved: using {}", p.display(), near.display());
+            src.path = near.to_string_lossy().into_owned();
+            p = near;
+        }
         match decode_file(&mut files, &p, s.sample_rate.hz()) {
             Ok(audio) => s.pool.insert(src.id, audio),
             Err(err) => missing.push(err),
@@ -1346,22 +1372,30 @@ fn read_bundle(bytes: &[u8]) -> Result<(String, std::collections::HashMap<String
     Ok((text, files))
 }
 
-pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
+fn take_path(e: &Engine, unsaved_dir: &Path, track: &str) -> PathBuf {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
+    let take_no = e.session().sources.len() + 1;
+    let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(track)));
+    (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no))
+}
+
+pub fn plan_prints(e: &Engine, unsaved_dir: &Path) -> Vec<(TrackId, usize, PathBuf)> {
+    let armed = e.session().tracks.iter().filter(|t| t.mixer.record_arm && openpt_mix::prints_bus(t));
+    armed.map(|t| (t.id, t.channels(), take_path(e, unsaved_dir, &t.name))).collect()
+}
+
+pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
     let s = e.session();
-    let take_no = s.sources.len() + 1;
     s.tracks
         .iter()
-        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive)
+        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive && !openpt_mix::prints_bus(t))
         .map(|t| {
             let first = match &t.mixer.input {
                 openpt_model::Route::Hardware(h) => s.input_first_channel(h),
                 _ => 0,
             };
             let inputs = (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect();
-            let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
-            let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no));
-            (t.id, inputs, path)
+            (t.id, inputs, take_path(e, unsaved_dir, &t.name))
         })
         .collect()
 }

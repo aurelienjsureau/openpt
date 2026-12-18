@@ -623,7 +623,18 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     ui.add(egui::TextEdit::singleline(path).desired_width(420.0));
+                    let audio = cmd == "file.import_audio" && app.services.pick_audio.is_some();
+                    if audio
+                        && ui.button(t!("Browse…")).clicked()
+                        && let Some(pick) = &app.services.pick_audio
+                    {
+                        let paths = pick();
+                        if !paths.is_empty() {
+                            action = Some((cmd.clone(), json!({"paths": paths})));
+                        }
+                    }
                     if let Some(pick) = &app.services.pick_open
+                        && !audio
                         && key == "path"
                         && cmd != "session.save_as"
                         && cmd != "session.save_copy"
@@ -960,10 +971,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         }
         if cmd == "file.import_audio"
-            && let Some(path) = params["path"].as_str()
+            && let Some(paths) = import_paths(&params)
         {
             let at = app.engine.session().edit.selection.start;
-            crate::import_jobs::start(app, vec![path.to_string()], at);
+            crate::import_jobs::start(app, paths, at);
             return;
         }
         match app.run(&cmd, params) {
@@ -1227,9 +1238,23 @@ fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+fn import_paths(params: &Value) -> Option<Vec<String>> {
+    if let Some(list) = params["paths"].as_array() {
+        return Some(list.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    }
+    Some(vec![params["path"].as_str()?.to_string()])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_import_takes_one_or_several_files() {
+        assert_eq!(import_paths(&json!({"paths": ["a.wav", "b.wav"]})), Some(vec!["a.wav".to_string(), "b.wav".to_string()]));
+        assert_eq!(import_paths(&json!({"path": "a.wav"})), Some(vec!["a.wav".to_string()]));
+        assert_eq!(import_paths(&json!({})), None);
+    }
 
     #[test]
     fn file_commands_get_path_prompts_with_sensible_names() {

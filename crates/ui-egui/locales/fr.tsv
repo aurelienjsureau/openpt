@@ -395,6 +395,7 @@ Instruments	Instruments
 Interface scale	Échelle de l'interface
 Invert	Inverser
 Key Input	Entrée de clé
+Use ARA	Utiliser ARA
 Key Listen	Écoute de la clé
 Key Signature	Armure
 Key Signature Staff	Portée d'armure
@@ -550,6 +551,7 @@ No Recent Sessions	Aucune session récente
 No Scrolling	Pas de défilement
 No Time	Pas de temps
 No Video track — File › Import › Video…	Aucune piste vidéo — Fichier › Importer › Vidéo…
+No autosave has been kept yet.	Aucune sauvegarde automatique pour l'instant.
 No background tasks are running.	Aucune tâche de fond en cours.
 No busses yet.	Aucun bus pour l'instant.
 No matches	Aucun résultat
@@ -685,6 +687,8 @@ Record (Cmd+Space)	Enregistrer (Cmd+Espace)
 Record Enable	Armement d'enregistrement
 Record Safe	Protection d'enregistrement
 Recover	Récupérer
+Recover Autosave	Récupérer une sauvegarde automatique
+Recover Autosave...	Récupérer une sauvegarde automatique...
 Recover Unsaved Work	Récupérer le travail non enregistré
 Rectified	Redressé
 Redo	Rétablir
@@ -1182,3 +1186,4 @@ Move or Copy Send	Déplacer ou copier le départ
 Color Theme	Thème de couleurs
 Dark	Sombre
 System	Système
+crashed while saving. The session is saved, but not this plug-in's latest ARA edits.	a planté pendant l'enregistrement. La session est enregistrée, mais pas les dernières retouches ARA de ce plugin.

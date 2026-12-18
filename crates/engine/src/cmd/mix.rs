@@ -120,6 +120,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("mix.insert_remove", "Remove Insert", [], None, "{track?, slot}", has_selection, insert_remove),
         cmd!("mix.insert_bypass", "Bypass Insert", [], None, "{track?, slot, value?: bool}", has_selection, insert_bypass),
+        cmd!("mix.insert_ara", "Use ARA", [], None, "{track?, slot, value?: bool}", has_selection, insert_ara),
         cmd!(
             "mix.insert_key",
             "Key Input",
@@ -474,6 +475,16 @@ fn insert_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad("mix.insert_bypass", "empty slot"))?;
     ins.bypass = val.unwrap_or(!ins.bypass);
     Ok(json!({"bypass": ins.bypass}))
+}
+
+fn insert_ara(e: &mut Engine, p: &Value) -> Result<Value> {
+    let (t, slot) = track_slot(e, p, "mix.insert_ara", INSERT_SLOTS)?;
+    let val = p.get("value").and_then(Value::as_bool);
+    let s = e.session_mut();
+    let ins =
+        s.track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut).ok_or_else(|| bad("mix.insert_ara", "empty slot"))?;
+    ins.no_ara = !val.unwrap_or(ins.no_ara);
+    Ok(json!({"ara": !ins.no_ara}))
 }
 
 fn insert_key(e: &mut Engine, p: &Value) -> Result<Value> {

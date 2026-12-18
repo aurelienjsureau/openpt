@@ -21,6 +21,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About OpenPT", "", None),
     ("window.dashboard", "Dashboard", "File > Dashboard...", None),
+    ("window.autosaves", "Recover Autosave", "File > Recover Autosave...", None),
     ("track.ara", "Melodyne", "Track > ARA Plugins > Melodyne", None),
     ("clip.ara", "Melodyne", "Clip > ARA Plugins > Melodyne", None),
     ("window.ara", "ARA Plugins", "Window > ARA Plugins", None),
@@ -526,6 +527,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 app.ui.window = if app.ui.window == MainWindow::Edit { MainWindow::Mix } else { MainWindow::Edit };
             }
             json!({"window": app.ui.window})
+        }
+        "window.autosaves" => {
+            let shown = app.autosave_history.is_some();
+            app.autosave_history = (!shown).then(|| app.autosave_dir.as_deref().map(openpt_engine::autosave::history).unwrap_or_default());
+            json!({"value": !shown})
         }
         "window.transport" => toggle(&mut app.ui.show_transport),
         "window.big_counter" => toggle(&mut app.ui.show_big_counter),

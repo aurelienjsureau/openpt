@@ -2228,9 +2228,10 @@ fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &
         }
         return;
     }
-    let Some(rec) = &app.recorder else { return };
-    let Some(take) = rec.live_take(track.id) else { return };
-    let block_len = openpt_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rec.sample_rate.max(1));
+    let print = app.printer.as_ref().and_then(|p| Some((p.live_take(track.id)?, p.sample_rate)));
+    let live = print.or_else(|| app.recorder.as_ref().and_then(|r| Some((r.live_take(track.id)?, r.sample_rate))));
+    let Some((take, rate)) = live else { return };
+    let block_len = openpt_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rate.max(1));
     let len = openpt_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
     let sel = s.edit.selection;
     let (start, pass) = if s.edit.loop_record && !sel.is_empty() { (sel.start, Some(sel.len())) } else { (app.record_start, None) };
