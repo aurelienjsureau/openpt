@@ -114,7 +114,7 @@ impl Dialogs {
             tempo: false,
             link: false,
             has_markers: v["markers"].as_u64().unwrap_or(0) > 0,
-            has_tempo: v["tempo_changes"].as_u64().unwrap_or(0) > 1,
+            has_tempo: v["tempo_changes"].as_u64().unwrap_or(0) > 0,
         })));
         Ok(())
     }

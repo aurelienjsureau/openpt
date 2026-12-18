@@ -3,7 +3,7 @@ use crate::theme::{Tokens, bold, mono, regular, rgb};
 use crate::widgets::FitScreen;
 use crate::widgets::{
     PannerEdit, PannerSpeaker, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text, raised_key,
-    rec_toggle, selector_box, selector_box_with_tooltip, shade, surround_panner, text_toggle, vgradient,
+    rec_toggle, selector_box, selector_box_with_tooltip, shade, strip_toggle, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use openpt_model::{ChannelFormat, Route, SurroundPan, Track, TrackId, TrackKind};
@@ -125,7 +125,7 @@ fn heat_panel(app: &mut SoundApp, ui: &mut Ui, col: Rect) {
         egui::UiBuilder::new().max_rect(sec.shrink2(vec2(4.0, 16.0)).translate(vec2(0.0, 4.0))).layout(egui::Layout::top_down(egui::Align::Center)),
     );
     c.spacing_mut().item_spacing.y = 2.0;
-    if text_toggle(&mut c, vec2(sec.width() - 8.0, 16.0), t!("BYPASS"), heat.bypass, t.mode_on, "Bypass HEAT on every track").clicked() {
+    if strip_toggle(&mut c, vec2(sec.width() - 8.0, 16.0), t!("BYPASS"), heat.bypass, t.mode_on, "Bypass HEAT on every track").clicked() {
         let _ = app.run("mix.heat", json!({"bypass": !heat.bypass}));
     }
     let (bar, _) = c.allocate_exact_size(vec2(sec.width() - 6.0, 8.0), egui::Sense::hover());
@@ -144,7 +144,7 @@ fn heat_panel(app: &mut SoundApp, ui: &mut Ui, col: Rect) {
         if !resp.dragged() {
             c.ctx().data_mut(|d| d.remove::<f32>(raw_id));
         }
-        c.label(egui::RichText::new(label).font(regular(9.0)).color(t.text_dim));
+        c.label(egui::RichText::new(label).font(regular(9.0)).color(t.strip_dim));
     }
 }
 
@@ -228,25 +228,6 @@ fn short_label(text: &str) -> &str {
         "INSTRUMENT" => "INST",
         _ => text,
     }
-}
-
-fn plate_ink(plate: Color32) -> Color32 {
-    let t = Tokens::current();
-    let dark = t.text_dark;
-    let light = Color32::WHITE;
-    if contrast(dark, plate) >= contrast(light, plate) { dark } else { light }
-}
-
-fn contrast(a: Color32, b: Color32) -> f64 {
-    let luminance = |color: Color32| {
-        let linear = |channel: u8| {
-            let s = f64::from(channel) / 255.0;
-            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
-    };
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 fn section_label(ui: &Ui, r: Rect, text: &str) {
@@ -377,11 +358,12 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
             );
             row.spacing_mut().item_spacing.x = 4.0;
             let bw = (inner_w - 12.0) / 2.0;
-            if text_toggle(&mut row, vec2(bw, 16.0), t!("PRE"), track.mixer.heat_pre, t.accent, "HEAT before the inserts (else after them)").clicked()
+            if strip_toggle(&mut row, vec2(bw, 16.0), t!("PRE"), track.mixer.heat_pre, t.accent, "HEAT before the inserts (else after them)")
+                .clicked()
             {
                 let _ = run_scoped(app, &row, "mix.heat_track", json!({"track": id.0, "pre": !track.mixer.heat_pre}));
             }
-            if text_toggle(&mut row, vec2(bw, 16.0), t!("BYP"), track.mixer.heat_bypass, t.mode_on, "Bypass HEAT on this track").clicked() {
+            if strip_toggle(&mut row, vec2(bw, 16.0), t!("BYP"), track.mixer.heat_bypass, t.mode_on, "Bypass HEAT on this track").clicked() {
                 let _ = run_scoped(app, &row, "mix.heat_track", json!({"track": id.0, "bypass": !track.mixer.heat_bypass}));
             }
             let level = app.meters.get(&id).map_or(0.0, |d| d.heat);
@@ -418,7 +400,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
             _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
             Some(k) => insert_slot(app, ui, track, k, sr),
             None if track.kind == TrackKind::Midi => {
-                ui.painter().text(sr.center(), Align2::CENTER_CENTER, format!("MIDI in: {}", midi_input_name(app, track)), regular(9.0), t.text_dim);
+                ui.painter().text(sr.center(), Align2::CENTER_CENTER, format!("MIDI in: {}", midi_input_name(app, track)), regular(9.0), t.strip_dim);
             }
             None => {}
         }
@@ -498,7 +480,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         let pdc = app.engine.session().edit.delay_compensation;
         for (k, (label, v)) in [("dly", dly), ("cmp", cmp)].into_iter().enumerate() {
             let ry = sec.min.y + 9.0 + k as f32 * 16.0;
-            ui.painter().text(pos2(x0 + 4.0, ry), Align2::LEFT_CENTER, label, regular(9.0), t.text_dim);
+            ui.painter().text(pos2(x0 + 4.0, ry), Align2::LEFT_CENTER, label, regular(9.0), t.strip_dim);
             let col = if k == 1 && !pdc {
                 t.text_dim
             } else if v > 0 {
@@ -527,11 +509,11 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         let in_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0), vec2(inner_w - 4.0, 16.0));
         let out_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 33.0), vec2(inner_w - 4.0, 16.0));
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
-        let resp = selector_box(&mut c, in_r.width(), in_r.height(), &input_name(app, track), t.counter_text);
+        let resp = selector_box(&mut c, in_r.width(), in_r.height(), &input_name(app, track), t.text);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Input"));
         route_popup(app, &resp, id, true);
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
-        let resp = selector_box(&mut c, out_r.width(), out_r.height(), &route_name(app, &track.mixer.output), t.counter_text);
+        let resp = selector_box(&mut c, out_r.width(), out_r.height(), &route_name(app, &track.mixer.output), t.text);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Output"));
         route_popup(app, &resp, id, false);
         let am_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 51.0), vec2(inner_w - 4.0, 16.0));
@@ -567,7 +549,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     let gr = Rect::from_min_size(pos2(x0 + 2.0, y), vec2(inner_w - 4.0, 16.0));
     let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-group", id.0)).max_rect(gr));
     let gname = app.engine.session().groups.iter().find(|g| g.members.contains(&id)).map_or(no_group.to_string(), |g| g.name.clone());
-    let _ = selector_box(&mut c, gr.width(), gr.height(), &gname, t.text_dim);
+    let _ = selector_box(&mut c, gr.width(), gr.height(), &gname, t.text);
     y += 22.0;
     let out_fmt = output_format(app, track);
     let surround_out =
@@ -624,7 +606,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     );
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
-        let ir = text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, "Input monitoring");
+        let ir = strip_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, "Input monitoring");
         if crate::widgets::pressed(&row, &ir) {
             track_button(app, &row, "mix.input_monitor", id);
         }
@@ -641,11 +623,11 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     );
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind != TrackKind::Master {
-        let sr = text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, "Solo · Ctrl-click: Solo Safe · Alt-click: all tracks");
+        let sr = strip_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, "Solo · Ctrl-click: Solo Safe · Alt-click: all tracks");
         safe_mark(&row, sr.rect, track.mixer.solo_safe);
         solo_button(app, &row, &sr, id);
         crate::midi_learn::on_right_click(app, &row, sr.rect, openpt_model::LearnTarget::Solo { track: id });
-        let mr = text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, "Mute · Alt-click: all tracks");
+        let mr = strip_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, "Mute · Alt-click: all tracks");
         if crate::widgets::pressed(&row, &mr) {
             track_button(app, &row, "mix.mute", id);
         }
@@ -729,10 +711,9 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         TrackKind::Folder => "folder",
         TrackKind::Video => "video",
     };
-    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, kind, regular(9.5), t.text_dim);
+    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, kind, regular(9.5), t.strip_dim);
     let nr = Rect::from_min_size(pos2(x0, bot - 26.0), vec2(inner_w, 18.0));
-    let plate = if selected { t.name_field_sel } else { rgb(track.color) };
-    let ink = if selected { t.text_dark } else { plate_ink(plate) };
+    let (plate, ink) = if selected { (t.name_field_sel, t.name_sel_text) } else { (t.name_field, t.name_text) };
     ui.painter().rect(nr, CornerRadius::same(2), plate, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
     let mut job = egui::text::LayoutJob::simple(track.name.clone(), bold(12.0), ink, (nr.width() - 4.0).max(1.0));
     job.wrap.max_rows = 1;
@@ -751,6 +732,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     if app.ui.mix_views.iter().any(|v| v == "color") {
         let cr = Rect::from_min_size(pos2(r.min.x, bot - 5.0), vec2(w, 5.0));
         ui.painter().rect_filled(cr, 0.0, rgb(track.color));
+        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(w, 3.0)), 0.0, rgb(track.color));
         if ui.interact(cr, ui.id().with(("strip_color", id.0)), Sense::click()).double_clicked() {
             if !selected {
                 crate::edit_window::click_track(app, id, egui::Modifiers::NONE, |_, t| !t.hidden && t.kind != TrackKind::Video);
@@ -822,7 +804,7 @@ fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark) {
     let well = r.shrink(1.5);
     p.rect_filled(well, 1.0, shade(fill, -0.18));
     p.rect_stroke(well, 1.0, Stroke::new(1.0, Color32::from_black_alpha(90)), StrokeKind::Inside);
-    let color = if matches!(mark, Mark::Letter(_)) { t.slot_mark.lerp_to_gamma(t.text, 0.55) } else { t.slot_mark };
+    let color = if matches!(mark, Mark::Letter(_)) { t.slot_mark.lerp_to_gamma(t.strip_text, 0.55) } else { t.slot_mark };
     draw_mark(p, r, mark, color);
 }
 

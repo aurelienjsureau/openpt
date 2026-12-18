@@ -514,10 +514,46 @@ fn session_data_tracks(_e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": tracks, "markers": other.markers.len(), "tempo_changes": other.tempo.tempos().len(), "name": other.name}))
 }
 
+fn rescale(s: &mut Session, ratio: f64) {
+    let at = |v: &mut i64| *v = (*v as f64 * ratio).round() as i64;
+    for m in &mut s.markers {
+        at(&mut m.start);
+        at(&mut m.end);
+    }
+    for t in &mut s.tracks {
+        for c in t.playlists.iter_mut().flat_map(|pl| pl.clips.iter_mut()) {
+            let mut end = c.start + c.length;
+            at(&mut end);
+            at(&mut c.start);
+            c.length = (end - c.start).max(1);
+            if let ClipContent::Audio { offset, .. } | ClipContent::Video { offset, .. } = &mut c.content {
+                at(offset);
+            }
+            c.gain_env.iter_mut().for_each(|p| at(&mut p.0));
+            at(&mut c.fade_in.len);
+            at(&mut c.fade_out.len);
+            at(&mut c.sync_point);
+            if let Some(w) = &mut c.warp {
+                at(&mut w.offset);
+                at(&mut w.length);
+                for m in &mut w.markers {
+                    at(&mut m.src);
+                    at(&mut m.at);
+                }
+            }
+        }
+        t.automation.iter_mut().flat_map(|l| l.points.iter_mut()).for_each(|p| at(&mut p.at));
+    }
+}
+
 fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.import_session_data";
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.to_string();
-    let other = donor_session(&path)?;
+    let mut other = donor_session(&path)?;
+    let (from, to) = (other.sample_rate.hz(), e.session().sample_rate.hz());
+    if from != to && from > 0 {
+        rescale(&mut other, f64::from(to) / f64::from(from));
+    }
     let dir = Path::new(&path).parent().map(Path::to_path_buf).unwrap_or_default();
     let names: Option<Vec<String>> =
         p.get("tracks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
@@ -863,6 +899,24 @@ mod tests {
         assert_eq!(r["enabled"], json!(["Keys"]));
         let r = e.execute("setup.video_sync_offset", &json!({"frames": 2})).unwrap();
         assert_eq!(r["samples"], 3200.0);
+    }
+
+    #[test]
+    fn import_session_data_follows_the_session_sample_rate() {
+        let mut other = Session::new("donor", openpt_time::SampleRate::HZ_44100);
+        let m = other.add_marker("Verse", openpt_model::MarkerKind::Marker, 44_100, 44_100);
+        other.markers.iter_mut().find(|x| x.id == m).unwrap().color = Some([142, 232, 2]);
+        other.tempo.set_tempo(0, 200.0).unwrap();
+        let dir = std::env::temp_dir().join(format!("openpt-rate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.openpt");
+        std::fs::write(&path, other.to_json().unwrap()).unwrap();
+        let mut e = Engine::new(Session::new("here", openpt_time::SampleRate::HZ_48000));
+        e.execute("file.import_session_data", &json!({"path": path.to_string_lossy(), "tracks": [], "markers": true, "tempo": true})).unwrap();
+        let got = &e.session().markers[0];
+        assert_eq!((got.start, got.color), (48_000, Some([142, 232, 2])));
+        assert!((e.session().tempo.tempos()[0].bpm - 200.0).abs() < 1e-9);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

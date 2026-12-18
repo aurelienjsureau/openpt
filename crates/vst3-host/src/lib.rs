@@ -401,6 +401,11 @@ pub fn pump_editor_timers() {
     ffi::pump_editor_timers();
 }
 
+pub fn hold_editors(on: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    ffi::hold_editors(on);
+}
+
 pub fn pump_plugin_messages() {
     #[cfg(not(target_arch = "wasm32"))]
     ffi::pump_plugin_messages();

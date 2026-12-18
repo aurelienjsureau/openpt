@@ -94,6 +94,7 @@ pub struct Marker {
     pub name: String,
     pub start: Position,
     pub end: Position,
+    pub color: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +252,7 @@ fn three_point(d: &[u8], at: usize) -> Option<(u64, u64, u64)> {
     Some((offset, length, start))
 }
 
+const MARKER_COLOR: usize = 163;
 const TICK_ZERO: u64 = 1_000_000_000_000;
 
 fn u64_at(d: &[u8], at: usize) -> Option<u64> {
@@ -293,7 +295,13 @@ fn timeline(d: &[u8], all: &[&Block], s: &mut PtxSession) {
         let Some((name, after)) = string_at(d, b.start + 6) else { continue };
         let (Some(number), Some(start), Some(end)) = (u16_at(d, b.start), position_at(d, after), position_at(d, after + 8)) else { continue };
         if !s.markers.iter().any(|m| m.number == number) {
-            s.markers.push(Marker { number, name, start, end });
+            let start = match (start, end) {
+                (Position::Samples(a), Position::Samples(b)) if b < a => end,
+                (Position::Ticks(a), Position::Ticks(b)) if b < a => end,
+                _ => start,
+            };
+            let color = u16_at(d, after + MARKER_COLOR).and_then(|c| u8::try_from(c).ok()).filter(|_| after + MARKER_COLOR + 2 <= b.end);
+            s.markers.push(Marker { number, name, start, end, color });
         }
     }
 }
@@ -609,6 +617,29 @@ mod tests {
         let tracks: Vec<(&str, TrackKind, bool)> = s.tracks.iter().map(|t| (t.name.as_str(), t.kind, t.stereo)).collect();
         assert_eq!(tracks, vec![("Master 1", TrackKind::Master, true), ("Kick", TrackKind::Audio, false), ("Verb", TrackKind::Aux, true)]);
         assert_eq!(s.audio_files, vec!["Kick_01.wav", "Snare_01.wav"]);
+    }
+
+    #[test]
+    fn markers_carry_their_colour_and_drop_a_stale_start() {
+        let one = |number: u16, start: u64, end: u64, color: i16| {
+            let mut c = number.to_le_bytes().to_vec();
+            c.extend_from_slice(&[0, 3, 1, 0]);
+            c.extend(string("Verse"));
+            c.extend_from_slice(&start.to_le_bytes());
+            c.extend_from_slice(&end.to_le_bytes());
+            c.resize(6 + 9 + MARKER_COLOR, 0);
+            c.extend_from_slice(&color.to_le_bytes());
+            c.resize(400, 0);
+            block(0x2077, &c)
+        };
+        let mut d = one(1, 502_740, 502_740, 13);
+        d.extend(one(2, 837_900, 502_740, -31));
+        let found = blocks(&d, 0, d.len(), 0);
+        let all: Vec<&Block> = found.iter().collect();
+        let mut s = PtxSession::default();
+        timeline(&d, &all, &mut s);
+        assert_eq!(s.markers.iter().map(|m| m.color).collect::<Vec<_>>(), vec![Some(13), None]);
+        assert!(s.markers.iter().all(|m| m.start == Position::Samples(502_740)));
     }
 
     #[test]

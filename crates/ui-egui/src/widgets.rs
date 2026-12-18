@@ -119,9 +119,21 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
     resp.on_hover_text(t!(tip))
 }
 
+pub fn strip_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color: Color32, tip: &str) -> Response {
+    let t = Tokens::current();
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let rest = if resp.hovered() { shade(t.strip_key, 0.08) } else { t.strip_key };
+    key(ui.painter(), r, &resp, if on { on_color } else { rest });
+    let col = if on { t.text_dark } else { t.strip_text };
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, t!(text), bold((size.y * 0.62).clamp(8.0, 13.0)), col);
+    resp.on_hover_text(t!(tip))
+}
+
 pub fn rec_toggle(ui: &mut Ui, size: egui::Vec2, on: bool, tip: &str) -> Response {
     let t = Tokens::current();
-    let style = button_style(t.rec, Color32::from_rgb(218, 112, 106), 2);
+    let mut style = button_style(t.rec, Color32::from_rgb(218, 112, 106), 2);
+    style.normal.fill = t.strip_key;
+    style.hovered.fill = shade(t.strip_key, 0.08);
     let resp = IconButton::new(tip, size, &style).selected(on).single_shape_frame().show(ui, |ui, r, tint| {
         key_light(ui.painter(), r.shrink(1.0));
         let rad = size.y * 0.24;
@@ -338,8 +350,8 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
 pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
     let t = Tokens::current();
     for (db, y) in meter_marks(meter_bar(r)) {
-        p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), regular(8.0), t.text_dim);
-        p.hline(x - 2.0..=x, y, Stroke::new(1.0, t.text_dim.gamma_multiply(0.7)));
+        p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), regular(8.0), t.strip_dim);
+        p.hline(x - 2.0..=x, y, Stroke::new(1.0, t.strip_dim.gamma_multiply(0.7)));
     }
 }
 
@@ -403,9 +415,9 @@ pub fn fader_with(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, numbers: bool) ->
     let mut last = f32::NEG_INFINITY;
     for mark in [12.0f32, 6.0, 0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0] {
         let y = slot.max.y - slot.height() * openpt_model::fader_db_to_pos(mark);
-        p.hline(slot.min.x - 6.0..=slot.min.x - 2.0, y, Stroke::new(1.0, t.text_dim.gamma_multiply(0.7)));
+        p.hline(slot.min.x - 6.0..=slot.min.x - 2.0, y, Stroke::new(1.0, t.strip_dim.gamma_multiply(0.7)));
         if numbers && numbers_x - r.min.x >= 10.0 && y - last >= 9.0 {
-            p.text(pos2(numbers_x, y), Align2::RIGHT_CENTER, format!("{}", mark.abs()), regular(8.0), t.text_dim);
+            p.text(pos2(numbers_x, y), Align2::RIGHT_CENTER, format!("{}", mark.abs()), regular(8.0), t.strip_dim);
             last = y;
         }
     }

@@ -68,6 +68,8 @@ impl eframe::App for App {
         } else if ctx.input(|i| i.viewport().close_requested()) && dialogs::ask_to_save(&mut self.0, "app.quit", &serde_json::json!({})) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        openpt_vst3_host::hold_editors(self.0.needs_front());
         openpt_ui_egui::fit_window_to_screen(ctx);
         openpt_ui_egui::maximize_at_launch(ctx);
         let (inner, maximized) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().maximized.unwrap_or(false)));

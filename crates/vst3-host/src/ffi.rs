@@ -2063,6 +2063,10 @@ pub(crate) fn pump_editor_timers() {
     window::pump_timers();
 }
 
+pub(crate) fn hold_editors(on: bool) {
+    window::hold(on);
+}
+
 pub(crate) fn pump_plugin_messages() {
     window::pump_messages();
 }
@@ -2080,6 +2084,8 @@ mod window {
     pub fn pump_timers() {}
 
     pub fn pump_messages() {}
+
+    pub fn hold(_on: bool) {}
 
     pub fn on_main_thread() -> bool {
         MainThreadMarker::new().is_some()
@@ -2188,7 +2194,7 @@ mod window {
         AdjustWindowRectEx, AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DestroyWindow, EnumThreadWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClientRect, GetForegroundWindow,
         GetWindow, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-        MF_STRING, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        MF_STRING, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WM_CLOSE,
         WM_ERASEBKGND, WM_LBUTTONDOWN, WM_PAINT, WM_SIZE, WM_SIZING, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW,
         WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_MAXIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
@@ -2250,6 +2256,28 @@ mod window {
     thread_local! {
         static PLUGIN_RESIZING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static STATES: RefCell<HashMap<usize, State>> = RefCell::new(HashMap::new());
+        static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn hold(on: bool) {
+        if !on_main_thread() || HOLDING.with(|h| h.replace(on)) == on {
+            return;
+        }
+        if !on {
+            for h in HELD.with(|v| std::mem::take(&mut *v.borrow_mut())) {
+                if STATES.with(|s| s.borrow().contains_key(&h)) {
+                    unsafe { ShowWindow(h as HWND, SW_SHOWNA) };
+                }
+            }
+            return;
+        }
+        let open: Vec<usize> = STATES.with(|s| s.borrow().keys().copied().filter(|h| unsafe { IsWindowVisible(*h as HWND) } != 0).collect());
+        HELD.with(|v| v.borrow_mut().clone_from(&open));
+        for h in open {
+            give_back_focus(h as HWND);
+            unsafe { ShowWindow(h as HWND, SW_HIDE) };
+        }
     }
 
     pub fn pump_timers() {
@@ -2878,6 +2906,10 @@ mod window {
 
         pub fn raise(&self) {
             if let Some(h) = self.live() {
+                if HOLDING.with(std::cell::Cell::get) {
+                    HELD.with(|v| v.borrow_mut().push(h as usize));
+                    return;
+                }
                 unsafe {
                     ShowWindow(h, SW_SHOW);
                     SetForegroundWindow(h);
@@ -2887,7 +2919,7 @@ mod window {
         }
 
         pub fn is_visible(&self) -> bool {
-            self.live().is_some_and(|h| unsafe { IsWindowVisible(h) } != 0)
+            self.live().is_some_and(|h| unsafe { IsWindowVisible(h) } != 0 || HELD.with(|v| v.borrow().contains(&(h as usize))))
         }
 
         pub fn close(self) {
@@ -2943,6 +2975,8 @@ mod window {
     pub fn pump_timers() {}
 
     pub fn pump_messages() {}
+
+    pub fn hold(_on: bool) {}
 
     pub fn on_main_thread() -> bool {
         true

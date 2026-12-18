@@ -2280,6 +2280,33 @@ mod bundle_tests {
     }
 }
 
+const PTX_MARKER_COLORS: [[u8; 3]; 24] = [
+    [40, 50, 255],
+    [70, 20, 255],
+    [102, 0, 255],
+    [147, 2, 222],
+    [215, 70, 220],
+    [255, 124, 214],
+    [251, 53, 142],
+    [250, 45, 95],
+    [246, 50, 50],
+    [250, 95, 35],
+    [250, 145, 20],
+    [242, 188, 0],
+    [224, 224, 0],
+    [142, 232, 2],
+    [90, 228, 15],
+    [40, 222, 40],
+    [25, 222, 90],
+    [25, 225, 140],
+    [35, 228, 190],
+    [44, 230, 228],
+    [52, 195, 245],
+    [63, 154, 255],
+    [55, 110, 255],
+    [48, 78, 255],
+];
+
 pub fn ptx_session(path: &str) -> Result<Session> {
     ptx_session_media(path).map(|x| x.0)
 }
@@ -2428,8 +2455,11 @@ pub fn ptx_session_media(path: &str) -> Result<(Session, Vec<String>)> {
         let kind = if end > start { openpt_model::MarkerKind::Selection } else { openpt_model::MarkerKind::Marker };
         let id = s.add_marker(&m.name, kind, start, end);
         let taken = s.markers.iter().any(|x| x.number == u32::from(m.number));
-        if let Some(x) = s.markers.iter_mut().find(|x| x.id == id).filter(|_| !taken) {
-            x.number = u32::from(m.number);
+        if let Some(x) = s.markers.iter_mut().find(|x| x.id == id) {
+            x.color = m.color.and_then(|c| PTX_MARKER_COLORS.get(usize::from(c)).copied());
+            if !taken {
+                x.number = u32::from(m.number);
+            }
         }
     }
     let mut media = Vec::new();

@@ -662,6 +662,10 @@ impl SoundApp {
         (fresh && !self.engine.session().tracks.iter().any(|t| t.mixer.record_arm)).then_some(why)
     }
 
+    pub fn needs_front(&self) -> bool {
+        self.dialogs.open.is_some() || self.ui.show_dashboard || self.ui.show_audio_welcome || self.ui.show_preferences
+    }
+
     pub(crate) fn modal_open(&self) -> bool {
         self.dialogs.open.is_some()
             || self.ui.show_dashboard

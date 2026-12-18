@@ -55,14 +55,17 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     static HOOK: AtomicIsize = AtomicIsize::new(0);
     static START_DOWN: AtomicBool = AtomicBool::new(false);
     static START_USED: AtomicBool = AtomicBool::new(false);
     static TEXT_FOCUS: AtomicBool = AtomicBool::new(false);
+    static CLICKED_TEXT: AtomicBool = AtomicBool::new(false);
+    static PLUGIN_TAKEN: Mutex<[bool; 256]> = Mutex::new([false; 256]);
     static QUEUE: Mutex<Vec<KeyEvent>> = Mutex::new(Vec::new());
     static TAKEN: Mutex<[bool; 256]> = Mutex::new([false; 256]);
     static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
@@ -73,10 +76,13 @@ mod imp {
         }
         let h = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), std::ptr::null_mut(), 0) };
         HOOK.store(h as isize, Ordering::Relaxed);
+        unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(plugin_proc), std::ptr::null_mut(), GetCurrentThreadId()) };
     }
 
     pub fn set_waker(wake: Box<dyn Fn() + Send + Sync>) {
-        let _ = WAKER.set(wake);
+        if WAKER.set(wake).is_ok() {
+            release_raw_keyboard();
+        }
     }
 
     pub fn set_text_focus(on: bool) {
@@ -119,33 +125,95 @@ mod imp {
         String::from_utf16_lossy(&buf[..n])
     }
 
-    fn plugin_front() -> bool {
+    fn in_plugin_window(w: HWND) -> bool {
+        !w.is_null() && class_of(unsafe { GetAncestor(w, GA_ROOT) }) == "OpenPTVst3Editor"
+    }
+
+    fn text_cursor() -> bool {
         unsafe {
-            let w = GetForegroundWindow();
-            if w.is_null() {
-                return false;
-            }
-            let mut pid = 0u32;
-            let thread = GetWindowThreadProcessId(w, &mut pid);
-            if pid != GetCurrentProcessId() || class_of(w) != "OpenPTVst3Editor" {
-                return false;
-            }
-            let mut info: GUITHREADINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-            if GetGUIThreadInfo(thread, &mut info) == 0 {
-                return true;
-            }
-            if info.flags & (GUI_CARETBLINKING | GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0 {
-                return false;
-            }
-            if !info.hwndFocus.is_null() {
-                let focus = class_of(info.hwndFocus).to_ascii_lowercase();
-                if focus.contains("edit") || focus.contains("combobox") {
-                    return false;
-                }
-            }
-            true
+            let now = GetCursor();
+            !now.is_null() && now == LoadCursorW(std::ptr::null_mut(), IDC_IBEAM)
         }
+    }
+
+    fn typing_in_plugin(focus: HWND) -> bool {
+        let class = class_of(focus).to_ascii_lowercase();
+        if class.ends_with("edit")
+            || class.starts_with("richedit")
+            || class.contains("combobox")
+            || CLICKED_TEXT.load(Ordering::Relaxed)
+            || text_cursor()
+        {
+            return true;
+        }
+        let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        (unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) }) != 0
+            && (!info.hwndCaret.is_null() || info.flags & (GUI_CARETBLINKING | GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0)
+    }
+
+    pub(super) fn stays_in_plugin(vk: u16, held: Held) -> bool {
+        match vk {
+            VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN => true,
+            VK_F4 => held.alt,
+            VK_ESCAPE | VK_TAB | VK_RETURN | VK_BACK | VK_DELETE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => !held.ctrl,
+            VK_SPACE | VK_F1..=VK_F20 | 0x30..=0x39 | 0x41..=0x5A | VK_OEM_1..=VK_OEM_3 | VK_OEM_4..=VK_OEM_7 => false,
+            _ => true,
+        }
+    }
+
+    fn plugin_key(focus: HWND, vk: u16, info: u32, pressed: bool) -> bool {
+        let slot = usize::from(vk & 0xFF);
+        let pad = pad_key(vk, info & (1 << 24) != 0);
+        if !pressed {
+            let was = PLUGIN_TAKEN.lock().is_ok_and(|mut t| std::mem::replace(&mut t[slot], false));
+            if was && let Some(key) = pad {
+                push(KeyEvent::Pad { key, down: false, held: held() });
+            }
+            return was;
+        }
+        if info & (1 << 30) != 0 {
+            return PLUGIN_TAKEN.lock().is_ok_and(|t| t[slot]);
+        }
+        let held = held();
+        if matches!(vk, VK_ESCAPE | VK_RETURN) {
+            CLICKED_TEXT.store(false, Ordering::Relaxed);
+        }
+        if down(VK_LWIN) || down(VK_RWIN) || (pad.is_none() && stays_in_plugin(vk, held)) || typing_in_plugin(focus) {
+            return false;
+        }
+        if let Ok(mut t) = PLUGIN_TAKEN.lock() {
+            t[slot] = true;
+        }
+        push(match pad {
+            Some(key) => KeyEvent::Pad { key, down: true, held },
+            None => KeyEvent::Plugin { vk, held },
+        });
+        true
+    }
+
+    unsafe extern "system" fn plugin_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32 && wparam as u32 & PM_REMOVE != 0 {
+            let msg = unsafe { &mut *(lparam as *mut MSG) };
+            match msg.message {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if in_plugin_window(msg.hwnd) => CLICKED_TEXT.store(text_cursor(), Ordering::Relaxed),
+                WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if in_plugin_window(msg.hwnd) => {
+                    let pressed = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                    if plugin_key(msg.hwnd, msg.wParam as u16, msg.lParam as u32, pressed) {
+                        msg.message = WM_NULL;
+                        msg.wParam = 0;
+                        msg.lParam = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    fn release_raw_keyboard() {
+        let keyboard = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_REMOVE, hwndTarget: std::ptr::null_mut() };
+        unsafe { RegisterRawInputDevices(&keyboard, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
     }
 
     fn down(vk: u16) -> bool {
@@ -224,12 +292,6 @@ mod imp {
                 push(KeyEvent::Pad { key: p, down: false, held: held() });
             }
             return was;
-        }
-        if vk == VK_SPACE && !START_DOWN.load(Ordering::Relaxed) && plugin_front() {
-            if !taken(vk, Some(true)) {
-                push(KeyEvent::Plugin { vk, held: held() });
-            }
-            return true;
         }
         if !ours() {
             return false;

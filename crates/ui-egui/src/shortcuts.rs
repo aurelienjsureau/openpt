@@ -50,7 +50,7 @@ fn search_chord(m: Modifiers, mac: bool) -> bool {
 
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    let typing = ctx.egui_wants_keyboard_input() || app.modal_open();
+    let typing = app.modal_open() || (ctx.egui_wants_keyboard_input() && ctx.input(|i| i.focused));
     crate::winkeys::set_context(ctx);
     crate::winkeys::set_text_focus(typing);
     let hooked = crate::winkeys::drain();

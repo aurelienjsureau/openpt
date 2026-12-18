@@ -391,8 +391,8 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     style.min_pane = 96.0;
     style.tab_height = MIDI_TAB_HEIGHT;
     style.background = t.panel_bg;
-    style.tab_background = t.panel_bg2;
-    style.active_background = t.row_selected;
+    style.tab_background = t.tab_bg;
+    style.active_background = t.tab_on;
     style.text = t.text;
     style.inactive_text = t.text_dim;
     style.border = egui::Stroke::new(1.0, t.border);

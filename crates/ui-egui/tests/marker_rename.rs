@@ -79,3 +79,36 @@ fn double_clicking_the_empty_ruler_still_adds_a_marker() {
     assert_eq!(r.app.dialogs.open_name(), None);
     assert_eq!(r.names().len(), 2);
 }
+
+#[test]
+fn clicking_the_rulers_moves_the_playhead() {
+    let mut r = Rig::new();
+    let click = |r: &mut Rig, at: Pos2| {
+        for pressed in [true, false] {
+            r.frame(vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+        r.frames(30);
+        r.app.engine.session().edit.playhead
+    };
+    let flag = r.flag("Verse");
+    assert_eq!(click(&mut r, flag + vec2(20.0, 0.0)), 96_000, "the marker name recalls the marker");
+    let mut last = 96_000;
+    for (i, label) in ["Markers", "Meter", "Tempo", "Bars|Beats", "Min:Secs"].into_iter().enumerate() {
+        let y = r
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == label && t.pos.x < flag.x && (t.pos.y - flag.y).abs() < 100.0 => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center().y)
+                }
+                _ => None,
+            })
+            .expect("ruler label");
+        let at = click(&mut r, pos2(flag.x + 120.0 + 40.0 * i as f32, y));
+        assert!(at > last, "{label}: {at} after {last}");
+        last = at;
+    }
+}

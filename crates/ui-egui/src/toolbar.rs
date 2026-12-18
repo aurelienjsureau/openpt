@@ -248,7 +248,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     let txt = fmt_pos(app, pos, main_fmt);
     ui.painter().text(pos2(main_r.max.x - 18.0, main_r.center().y), Align2::RIGHT_CENTER, txt, mono(26.0), t.counter_text);
     let resp = ui.interact(main_r, ui.id().with("main_counter"), Sense::click());
-    icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
+    icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.screen_dim);
     egui::Popup::menu(&resp).show(|ui| {
         for f in TimeFormat::ALL {
             if ui.selectable_label(main_fmt == f, f.label()).clicked() {
@@ -273,7 +273,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().text(pos2(r.min.x + 150.0, y), Align2::RIGHT_CENTER, fmt_pos(app, pos, sub_fmt), mono(11.0), t.counter_text);
     let st = if app.engine.is_dirty() { "modified" } else { "saved" };
     let dev = app.player.as_ref().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
-    ui.painter().text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, format!("{st} · {dev}"), regular(10.0), t.text_dim);
+    ui.painter().text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, format!("{st} · {dev}"), regular(10.0), t.screen_dim);
 }
 
 fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
@@ -301,7 +301,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
     let nresp = ui.interact(nr, ui.id().with("nudge_value"), Sense::click());
     value_menu(app, &nresp, "view.nudge");
     for rr in [gr, nr] {
-        icons::draw(ui.painter(), Rect::from_center_size(pos2(rr.max.x - 6.0, rr.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
+        icons::draw(ui.painter(), Rect::from_center_size(pos2(rr.max.x - 6.0, rr.center().y), vec2(10.0, 10.0)), "triangle_down", t.screen_dim);
     }
 }
 
@@ -522,7 +522,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 82.0, r.min.y + 48.0), vec2(13.0, 13.0)), "note", t.counter_text);
     tempo_value(app, ui, r.max.x - 8.0, r.min.y + 48.0, bpm);
     let clk = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 40.0), vec2(18.0, 18.0));
-    icons::draw(ui.painter(), clk, "click", if click { t.counter_text } else { t.text_dim });
+    icons::draw(ui.painter(), clk, "click", if click { t.counter_text } else { t.screen_dim });
     if ui.interact(clk, ui.id().with("click"), Sense::click()).on_hover_text(t!("Click")).clicked() {
         let _ = app.run("options.click", json!({}));
     }

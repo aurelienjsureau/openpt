@@ -74,7 +74,7 @@ fn follow(bank: usize, width: usize, tracks: &[TrackId], anchor: Option<TrackId>
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const FADER_GRACE: f64 = 0.4;
+const FADER_GRACE: f64 = 0.15;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn held(live: &Live, n: u8, now: f64) -> bool {
@@ -158,6 +158,7 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
         any = true;
         let protocol = live.port.protocol;
         let offset: usize = cfgs.iter().take(row).filter(|c| c.active()).map(Controller::width).sum();
+        let mut echo: [Option<f32>; 8] = [None; 8];
         for ev in live.port.poll() {
             let bank = app.surfaces.bank;
             let track_at = |n: u8| tracks.get(bank + offset + usize::from(n)).copied();
@@ -165,6 +166,9 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
                 SurfaceEvent::Fader(n, pos) => {
                     if let Some(at) = live.moved_at.get_mut(usize::from(n)) {
                         *at = now;
+                    }
+                    if let Some(e) = echo.get_mut(usize::from(n)) {
+                        *e = Some(pos);
                     }
                     if let Some(t) = track_at(n) {
                         let db = openpt_model::fader_pos_to_db(pos).clamp(-144.0, 12.0);
@@ -176,6 +180,10 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
                         *x = down;
                     }
                     if !down {
+                        if let Some(at) = live.moved_at.get_mut(usize::from(n)) {
+                            *at = f64::MIN;
+                        }
+                        live.sent.remove(&(n, "fader"));
                         app.engine.end_merge();
                     }
                 }
@@ -233,6 +241,15 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
             if t > f64::MIN && !live.touched[n] && now - t >= FADER_GRACE {
                 live.moved_at[n] = f64::MIN;
                 app.engine.end_merge();
+            }
+        }
+        if protocol != openpt_playback::surface::Protocol::Hui {
+            for (n, pos) in (0u8..).zip(echo) {
+                if let Some(pos) = pos.filter(|_| live.touched[usize::from(n)]) {
+                    for m in protocol.fader(n, pos) {
+                        live.port.send(&m);
+                    }
+                }
             }
         }
         if now - live.last_ping >= 1.0 {

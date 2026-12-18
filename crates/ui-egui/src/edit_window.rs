@@ -110,7 +110,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     drive_drag(app, ui.ctx());
     egui::Panel::top("edit_toolbar").exact_size(toolbar::HEIGHT).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| toolbar::show(app, ui));
     egui::Panel::bottom("edit_status").exact_size(22.0).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| status_bar(app, ui));
-    egui::Panel::bottom("lower_dock_tabs").exact_size(22.0).frame(egui::Frame::NONE.fill(t.panel_bg2)).show(ui, |ui| dock_tabs(app, ui));
+    egui::Panel::bottom("lower_dock_tabs").exact_size(22.0).frame(egui::Frame::NONE.fill(t.tab_bg)).show(ui, |ui| dock_tabs(app, ui));
     if app.ui.show_universe {
         egui::Panel::top("universe").exact_size(64.0).frame(egui::Frame::NONE.fill(Tokens::current().universe_bg)).show(ui, |ui| universe(app, ui));
     }
@@ -645,7 +645,7 @@ fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[
                             Align2::LEFT_CENTER,
                             format!("{}", (ev.bpm * 100.0).round() / 100.0),
                             bold(11.0),
-                            Color32::from_rgb(94, 177, 142),
+                            t.ruler_ink,
                         );
                     }
                 }
@@ -671,7 +671,7 @@ fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[
                         Align2::LEFT_CENTER,
                         format!("{}/{}", ev.numerator, ev.denominator),
                         bold(11.0),
-                        Color32::from_rgb(120, 186, 201),
+                        if crate::theme::is_light() { t.ruler_ink } else { Color32::from_rgb(120, 186, 201) },
                     );
                 }
             }
@@ -700,6 +700,8 @@ fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[
                 {
                     let at = snap(&s, sample_at(&s, tl, p.x).max(0));
                     let _ = app.run("event.add_key_change", json!({"at": at, "key": "G major"}));
+                } else {
+                    ruler_locate(app, &resp, &s, tl);
                 }
             }
             "timecode2" => {
@@ -715,6 +717,20 @@ fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[
                     _ => 1,
                 };
                 painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(70, 98, 22) } else { t.marker_ruler });
+                let mut spans: Vec<(i64, Color32)> = s
+                    .markers
+                    .iter()
+                    .filter(|m| id != "chords" && m.kind != openpt_model::MarkerKind::Selection && (m.ruler == lane || (lane == 1 && m.ruler == 0)))
+                    .map(|m| (m.start, m.color.map_or(Color32::from_rgb(232, 200, 64), rgb)))
+                    .collect();
+                spans.sort_by_key(|m| m.0);
+                for (i, (start, col)) in spans.iter().enumerate() {
+                    let end = spans.get(i + 1).map_or(row.max.x, |n| x_of(&s, tl, n.0));
+                    let span = Rect::from_x_y_ranges(x_of(&s, tl, *start)..=end, row.y_range()).intersect(row);
+                    if span.is_positive() {
+                        painter.rect_filled(span.shrink2(vec2(0.0, 1.0)), 0.0, crate::theme::marker_span(*col));
+                    }
+                }
                 for m in s.markers.iter().filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0)) {
                     let x = x_of(&s, tl, m.start);
                     let col = m.color.map_or(Color32::from_rgb(232, 200, 64), rgb);
@@ -737,7 +753,15 @@ fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[
                 }
                 let resp = ui.interact(row, ui.id().with(("marker_ruler", lane)), Sense::click_and_drag());
                 let hit_at = |x: f32| {
-                    s.markers.iter().filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0)).find(|m| (x_of(&s, tl, m.start) - x).abs() < 8.0)
+                    let on_lane = || s.markers.iter().filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0)).map(|m| (x_of(&s, tl, m.start), m));
+                    let flag = on_lane().filter(|(at, _)| (at - x).abs() < 8.0).min_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()));
+                    flag.or_else(|| {
+                        on_lane()
+                            .filter(|(at, _)| *at <= x)
+                            .max_by(|a, b| a.0.total_cmp(&b.0))
+                            .filter(|(at, m)| x <= at + 8.0 + painter.layout_no_wrap(m.name.clone(), bold(11.0), t.marker_text).size().x)
+                    })
+                    .map(|(_, m)| m)
                 };
                 let menu_key = ui.id().with(("marker_menu", lane));
                 if resp.secondary_clicked() {
@@ -801,6 +825,8 @@ fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[
                         && let Some(m) = hit
                     {
                         let _ = app.run("markers.recall", json!({"number": m.number}));
+                    } else if ui.ctx().data(|d| d.get_temp::<u32>(drag_key)).is_none() && !resp.drag_stopped() {
+                        ruler_locate(app, &resp, &s, tl);
                     }
                 }
             }
@@ -808,12 +834,7 @@ fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[
                 if let Some(f) = fmt {
                     timebase_ruler(ui, &painter, &s, tl, row, view, f, s.frame_rate, i + 1 == rulers.len());
                     let resp = ui.interact(row, ui.id().with(("ruler", id.as_str())), Sense::click_and_drag());
-                    if (resp.clicked() || resp.dragged())
-                        && let Some(p) = resp.interact_pointer_pos()
-                    {
-                        let at = sample_at(&s, tl, p.x).max(0);
-                        let _ = app.run("transport.locate", json!({"at": at}));
-                    }
+                    ruler_locate(app, &resp, &s, tl);
                 }
             }
         }
@@ -828,9 +849,20 @@ fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[
     ui.painter().line_segment([pos2(area.min.x, area.max.y - 1.0), pos2(area.max.x, area.max.y - 1.0)], Stroke::new(1.0, t.border));
 }
 
+fn ruler_locate(app: &mut SoundApp, resp: &egui::Response, s: &Session, tl: Rect) {
+    if (resp.clicked() || resp.dragged())
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let _ = app.run("transport.locate", json!({"at": snap(s, sample_at(s, tl, p.x).max(0))}));
+    }
+}
+
 fn ruler_range(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, s: &Session, tl: Rect, ruler: &'static str) {
     if resp.clicked() || resp.drag_started() {
         app.ruler_focus = Some(ruler);
+    }
+    if resp.clicked() && !crate::mix_window::click_mods(ui).alt {
+        ruler_locate(app, resp, s, tl);
     }
     if !resp.dragged() {
         return;
@@ -955,7 +987,7 @@ fn column_titles(ui: &Ui, rulers: Rect, cols: &[Column]) {
     let mut x = rulers.min.x + HEADER_W;
     let end = rulers.min.x + header_width(cols);
     let row = Rect::from_min_max(pos2(x, rulers.max.y - COLUMN_TITLES_H - 3.0), pos2(end, rulers.max.y));
-    ui.painter().rect_filled(row, 0.0, t.panel_bg2);
+    ui.painter().rect_filled(row, 0.0, t.col_header);
     ui.painter().hline(rulers.min.x..=end, row.min.y + 0.5, line);
     ui.painter().hline(rulers.min.x..=end, row.max.y - 0.5, line);
     ui.painter().vline(end - 0.5, row.y_range(), line);
@@ -1254,16 +1286,14 @@ fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, sele
     }
     let indent = folder_depth(app.engine.session(), track) as f32 * 10.0;
     let name_r = at(16.0 + indent, 1.5, 97.0 - indent, 15.0);
-    if selected {
-        ui.painter().rect_filled(name_r, 2.0, t.name_field_sel);
-    }
+    ui.painter().rect_filled(name_r, 2.0, if selected { t.name_field_sel } else { t.name_field });
     let shown_name = if app.engine.session().edit.flag("edit_view.track_number") {
         let n = app.engine.session().track_index(id).map_or(0, |i| i + 1);
         format!("{n}  {}", track.name)
     } else {
         track.name.clone()
     };
-    let name_color = if selected { t.text_dark } else { t.text.lerp_to_gamma(t.text_dim, 0.4) };
+    let name_color = if selected { t.name_sel_text } else { t.name_text };
     ui.painter().with_clip_rect(name_r).text(pos2(name_r.min.x + 1.5, name_r.center().y), Align2::LEFT_CENTER, &shown_name, bold(12.5), name_color);
     let nresp = ui.interact(name_r, ui.id().with(("name", id.0)), Sense::click_and_drag());
     if nresp.double_clicked() {
@@ -1278,7 +1308,7 @@ fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, sele
     let pl_r = at(114.0, 1.0, 11.0, 14.5);
     let presp = ui.interact(pl_r, ui.id().with(("pl", id.0)), Sense::click());
     ui.painter().rect_filled(pl_r, 1.5, shade(head_bg, if presp.hovered() { -0.2 } else { -0.35 }));
-    arrow(ui.painter(), pos2(pl_r.center().x, pl_r.min.y + 5.75), true, t.text);
+    arrow(ui.painter(), pos2(pl_r.center().x, pl_r.min.y + 5.75), true, t.strip_text);
     egui::Popup::menu(&presp.on_hover_text(t!("Playlists"))).show(|ui| {
         if ui.button(t!("New...")).clicked() {
             let _ = app.run("track.playlist_new", json!({"track": id.0}));
@@ -1506,17 +1536,17 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, key: HeaderKey, lit: bool, im
     } else {
         (color, 0.0)
     };
-    let [top, bottom] = t.slot_face.map(|f| f.lerp_to_gamma(tint, k));
+    let [top, bottom] = [shade(t.strip_key, 0.06), t.strip_key].map(|f| f.lerp_to_gamma(tint, k));
     raised_key(ui.painter(), r, [shade(top, 0.08), shade(bottom, -0.12)], resp.hovered());
     let ink = if lit {
         t.text_dark
     } else if implied {
-        t.text.lerp_to_gamma(color, 0.3)
+        t.strip_text.lerp_to_gamma(color, 0.3)
     } else {
-        t.text
+        t.strip_text
     };
     if rec {
-        ui.painter().circle_filled(r.center(), 4.0, if lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) });
+        ui.painter().circle_filled(r.center(), 4.0, if lit { Color32::WHITE } else { t.strip_text.lerp_to_gamma(color, 0.3) });
     } else {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, label.get(..1).unwrap_or_default(), bold(11.0), ink);
     }
@@ -1580,7 +1610,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let ui = column_ui(ui, "io", r);
     let row = |y: f32, h: f32| (r.height() >= y + h + 1.0).then_some(Rect::from_min_size(r.min + vec2(7.0, y), vec2(r.width() - 14.0, h)));
     if let Some(input) = row(4.0, 15.0) {
-        let resp = header_selector(&ui, input, ui.id().with(("in", id.0)), &crate::mix_window::input_name(app, track), t.counter_text, true);
+        let resp = header_selector(&ui, input, ui.id().with(("in", id.0)), &crate::mix_window::input_name(app, track), t.text, true);
         crate::mix_window::route_popup(app, &resp.on_hover_text(t!("Input")), id, true);
     }
     if let Some(out) = row(21.0, 17.0) {
@@ -1590,7 +1620,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         raised_key(ui.painter(), out, t.slot_face, resp.hovered() || fresp.hovered());
         groove(ui.painter(), fader.min.x - 0.5, out.min.y + 1.0..=out.max.y - 1.0, t.slot_face[0]);
         let name = crate::mix_window::route_name(app, &track.mixer.output);
-        ui.painter().with_clip_rect(sel.shrink(1.0)).text(sel.center(), Align2::CENTER_CENTER, name, bold(10.0), t.counter_text);
+        ui.painter().with_clip_rect(sel.shrink(1.0)).text(sel.center(), Align2::CENTER_CENTER, name, bold(10.0), t.text);
         let c = fader.center() + vec2(0.5, 0.0);
         ui.painter().vline(c.x, c.y - 5.0..=c.y + 5.0, Stroke::new(1.0, t.text));
         ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, -1.5), vec2(5.0, 2.5)), 0.5, t.text);
@@ -1602,7 +1632,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     }
     if let Some(vr) = row(45.0, 30.0).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
-        ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
+        ui.painter().rect_filled(vr.shrink(1.5), 1.5, t.counter_bg);
         let m = &track.mixer;
         let now = app.position();
         let panner = crate::mix_window::has_panner(app, track);
@@ -1611,7 +1641,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         } else {
             (0..m.pan.len().min(2)).map(|i| crate::widgets::pan_text(openpt_mix::pan_at(track, i, now))).collect::<Vec<_>>().join(" ")
         };
-        let ink = Tokens::DARK.counter_text;
+        let ink = t.counter_text;
         let stereo = panner && m.pan.len() >= 2;
         if stereo {
             let y = vr.min.y + 22.0;
@@ -2302,16 +2332,8 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
                 }
                 let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / span) * (body_r.height() - 6.0);
                 let nh = ((body_r.height() - 6.0) / span).clamp(1.5, 6.0);
-                let vcol = if crate::theme::is_light() {
-                    Color32::from_rgb(20, 20 + n.velocity, 40)
-                } else {
-                    wave.gamma_multiply(0.5 + f32::from(n.velocity) / 254.0)
-                };
-                p.rect_filled(
-                    Rect::from_min_max(pos2(nx0, y - nh * 0.5), pos2(nx1, y + nh * 0.5)),
-                    1.0,
-                    if selected { Color32::from_rgb(16, 16, 16) } else { vcol },
-                );
+                let vcol = wave.gamma_multiply(0.5 + f32::from(n.velocity) / 254.0);
+                p.rect_filled(Rect::from_min_max(pos2(nx0, y - nh * 0.5), pos2(nx1, y + nh * 0.5)), 1.0, if selected { wave } else { vcol });
             }
         }
     }
@@ -2333,7 +2355,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
     let show_gain = !dim && gain_line_view(s, track);
     if show_gain && body_r.height() > 12.0 {
         let gy = |db: f32| body_r.max.y - 3.0 - ((db.clamp(-36.0, 36.0) + 36.0) / 72.0) * (body_r.height() - 6.0);
-        let col = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
+        let col = crate::theme::over_clip(170);
         if clip.gain_env.is_empty() {
             painter.line_segment([pos2(x0, gy(clip.gain_db)), pos2(x1, gy(clip.gain_db))], Stroke::new(1.0, col));
         } else {
@@ -2348,12 +2370,12 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
         }
     }
     if !dim && let Some(icon) = clip_gain_icon(s, tl, lane, clip) {
-        let col = Color32::from_rgba_unmultiplied(255, 255, 255, 200);
+        let col = crate::theme::over_clip(200);
         painter.line_segment([pos2(icon.center().x, icon.min.y), pos2(icon.center().x, icon.max.y)], Stroke::new(1.0, col));
         painter.rect_filled(Rect::from_center_size(pos2(icon.center().x, icon.center().y + 2.0), vec2(icon.width(), 3.0)), 1.0, col);
         painter.text(pos2(icon.max.x + 3.0, icon.center().y), Align2::LEFT_CENTER, format!("{:+.1} dB", clip.gain_db), regular(9.5), col);
     }
-    let fade_col = Color32::from_rgba_unmultiplied(255, 255, 255, 90);
+    let fade_col = crate::theme::over_clip(90);
     for (side, fade) in [(true, fade_in), (false, fade_out)] {
         if fade.len <= 0 {
             continue;
@@ -2366,7 +2388,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
         if !dim && s.edit.tool == Tool::Smart && AutoParam::parse(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
-            let col = Color32::from_rgba_unmultiplied(255, 255, 255, if active || hovered { 230 } else { 200 });
+            let col = crate::theme::over_clip(if active || hovered { 230 } else { 200 });
             painter.with_clip_rect(vis).circle(midpoint, 3.5, body, Stroke::new(1.0, col));
         }
     }
@@ -2392,7 +2414,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
             Color32::WHITE,
             Stroke::NONE,
         ));
-        painter.line_segment([pos2(x, r.min.y), pos2(x, r.max.y - name_h)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90)));
+        painter.line_segment([pos2(x, r.min.y), pos2(x, r.max.y - name_h)], Stroke::new(1.0, crate::theme::over_clip(90)));
     }
     let time_text = if s.edit.flag("view.clip.time.current") {
         Some(s.format_position(clip.start, s.edit.main_counter))
@@ -2838,7 +2860,9 @@ pub fn clip_gain_icon(s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Option<
     let x0 = x_of(s, tl, clip.start).max(lane.min.x);
     let x1 = x_of(s, tl, clip.end()).min(lane.max.x);
     let shown = matches!(clip.content, ClipContent::Audio { .. }) && (s.edit.flag("view.clip.gain_info") || clip.gain_db.abs() > 0.01);
-    (shown && x1 - x0 >= 48.0 && lane.height() >= 30.0).then(|| Rect::from_min_size(pos2(x0 + 4.0, lane.max.y - 16.0), vec2(9.0, 13.0)))
+    let name_h = clip_name_height(s, lane);
+    (shown && x1 - x0 >= 48.0 && lane.height() - name_h >= 20.0)
+        .then(|| Rect::from_min_size(pos2(x0 + 4.0, lane.max.y - name_h - 16.0), vec2(9.0, 13.0)))
 }
 
 fn clip_gain_popup(ctx: &egui::Context, fader_bottom: Pos2, pos: f32) {
@@ -3790,6 +3814,11 @@ fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         }
     } else if !app.is_playing() {
         let x = x_of(s, tl, sel.start);
+        if x >= tl.min.x && x <= tl.max.x {
+            let top = area.min.y + 2.0;
+            painter.line_segment([pos2(x, top), pos2(x, tl.min.y)], Stroke::new(1.0, t.accent));
+            painter.add(Shape::convex_polygon(vec![pos2(x - 5.0, top), pos2(x + 5.0, top), pos2(x, top + 7.0)], t.accent, Stroke::NONE));
+        }
         let now = ui.input(|i| i.time);
         let (id, key) = (ui.id().with("insertion_blink"), (sel.start, s.edit.selected_tracks.clone()));
         let since = ui.ctx().data_mut(|d| {

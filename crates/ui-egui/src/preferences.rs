@@ -384,6 +384,15 @@ fn page_body(ui: &mut Ui, page: Page, q: &str, a: &mut App, o: &mut Opts, open_w
         let [left, right] = cols else { return };
         match page {
             Page::Display => {
+                group(right, q, "Color Theme", &["Theme", "Dark", "Classic"], |ui| {
+                    ui.horizontal(|ui| {
+                        for mode in ThemeMode::ALL {
+                            if ui.radio(a.theme == mode, t!(mode.label())).clicked() {
+                                a.theme = mode;
+                            }
+                        }
+                    });
+                });
                 group(right, q, "Edit Window", &["Edit Window Scrolling"], |ui| {
                     row(ui, q, "Edit Window Scrolling", |ui| {
                         combo(

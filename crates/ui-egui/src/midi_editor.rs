@@ -1,5 +1,5 @@
 use crate::SoundApp;
-use crate::theme::{Tokens, bold, regular};
+use crate::theme::{Tokens, bold, pick, regular};
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use openpt_model::{ClipContent, ClipId, Tool};
 use openpt_time::TICKS_PER_QUARTER;
@@ -225,7 +225,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         let pitch = top - r;
         let y = y_of(pitch);
         let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), rh));
-        painter.rect_filled(row, 0.0, if is_black(pitch) { Color32::from_rgb(30, 30, 32) } else { Color32::from_rgb(40, 40, 42) });
+        painter.rect_filled(row, 0.0, if is_black(pitch) { pick(30, 156) } else { pick(40, 174) });
         let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, rh - 1.0));
         painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
         if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
@@ -236,7 +236,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                 regular(8.0),
                 Color32::from_rgb(40, 40, 40),
             );
-            painter.line_segment([pos2(roll.min.x, y + rh), pos2(roll.max.x, y + rh)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+            painter.line_segment([pos2(roll.min.x, y + rh), pos2(roll.max.x, y + rh)], Stroke::new(1.0, pick(64, 142)));
         }
     }
     let kresp = ui.interact(keys, ui.id().with(("piano_keys", cid.0)), Sense::click_and_drag());
@@ -275,7 +275,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         let mut a = v0.div_euclid(grid_ticks) * grid_ticks;
         while a <= v1 {
             let x = x_of(a - base_tick);
-            painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, Color32::from_rgb(48, 48, 52)));
+            painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, pick(48, 164)));
             a += grid_ticks;
         }
     }
@@ -283,7 +283,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         let mut a = v0.div_euclid(tpbeat) * tpbeat;
         while a <= v1 {
             let x = x_of(a - base_tick);
-            painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, Color32::from_rgb(62, 62, 68)));
+            painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, pick(62, 146)));
             a += tpbeat;
         }
     }
@@ -300,7 +300,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         let x = x_of(tm.bar_start_tick(b) - base_tick);
         let major = (b - 1).rem_euclid(every) == 0;
         if major || bar_px >= 6.0 {
-            painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, Color32::from_rgb(96, 96, 104)));
+            painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, pick(96, 106)));
         }
         if major {
             rp.line_segment([pos2(x, ruler.min.y + 3.0), pos2(x, ruler.max.y)], Stroke::new(1.0, t.text_dim));
@@ -529,7 +529,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         let _ = app.run("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
         app.midi.selected.clear();
     }
-    ui.painter().rect_filled(vel, 0.0, Color32::from_rgb(28, 28, 30));
+    ui.painter().rect_filled(vel, 0.0, pick(28, 166));
     ui.painter().text(pos2(full.min.x + 6.0, vel.center().y), Align2::LEFT_CENTER, t!("Velocity"), regular(10.0), t.text_dim);
     let vresp = ui.interact(vel, ui.id().with(("vel", cid.0)), Sense::click_and_drag());
     for (i, n) in sequence.notes.iter().enumerate() {

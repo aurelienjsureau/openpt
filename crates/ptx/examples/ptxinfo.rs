@@ -10,7 +10,7 @@ fn main() {
                 println!("group {} vca={:?} {:?}", g.name, g.vca, g.members);
             }
             for m in &s.markers {
-                println!("marker {} {} {:?} {:?}", m.number, m.name, m.start, m.end);
+                println!("marker {} {} {:?} {:?} {:?}", m.number, m.name, m.start, m.end, m.color);
             }
             for t in &s.tracks {
                 println!(
