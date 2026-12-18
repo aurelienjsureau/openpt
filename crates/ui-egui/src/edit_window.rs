@@ -1102,6 +1102,9 @@ fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, 
     if track.view == "playlists" {
         playlist_lanes(app, ui, track, row, main_h, tl);
     }
+    if track.inactive {
+        crate::widgets::inactive_veil(ui.painter(), Rect::from_min_max(row.min, pos2(tl.max.x, row.max.y)));
+    }
 }
 
 fn folder_overview(painter: &egui::Painter, s: &Session, folder: &Track, tl: Rect, lane: Rect, view: Range) {
@@ -1439,7 +1442,9 @@ fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, sele
         }
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
-    header_meter(ui, Rect::from_min_max(pos2(head.max.x - 8.0, head.min.y + 1.0), pos2(head.max.x, head.max.y - 1.5)), &md, track.channels() >= 2);
+    let meter_r = Rect::from_min_max(pos2(head.max.x - 8.0, head.min.y + 1.0), pos2(head.max.x, head.max.y - 1.5));
+    header_meter(ui, meter_r, &md, track.channels() >= 2);
+    crate::mix_window::clear_clips_on_click(app, ui, meter_r, ("header_meter", track.id.0));
 }
 
 fn elastic_label(alg: &str) -> &'static str {

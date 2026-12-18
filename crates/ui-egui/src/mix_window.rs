@@ -706,6 +706,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     } else {
         meter(ui, mr, md.shown(0), md.hold[0], md.clip);
     }
+    clear_clips_on_click(app, ui, mr, ("strip_meter", id.0));
     if md.gr > 0.1 {
         ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);
         let gr_bar =
@@ -757,6 +758,9 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
             crate::windows::open_color_palette_for_tracks(app, ui.ctx());
         }
     }
+    if track.inactive {
+        crate::widgets::inactive_veil(ui.painter(), r);
+    }
     ui.painter().line_segment([pos2(r.max.x, r.min.y), pos2(r.max.x, r.max.y)], Stroke::new(1.0, t.border));
 }
 
@@ -790,6 +794,7 @@ enum Mark {
 }
 
 const COMPACT_SLOT: f32 = 30.0;
+const PLUGIN_MENU_W: f32 = 300.0;
 const NAME_SIZE: f32 = 9.5;
 
 fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
@@ -856,6 +861,11 @@ fn level_icon(r: Rect) -> Rect {
 
 #[derive(Debug, Clone, Copy)]
 struct InsertDrag {
+    track: TrackId,
+    slot: usize,
+}
+
+struct SendDrag {
     track: TrackId,
     slot: usize,
 }
@@ -965,6 +975,7 @@ fn insert_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize
 }
 
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize) {
+    ui.set_min_width(PLUGIN_MENU_W);
     let instrument_track = app.engine.session().track(id).is_some_and(|t| t.kind == TrackKind::Instrument);
     let search = MenuSearch::show(ui, egui::Id::new(("plugin-search", id.0, slot)), "Search plugins…");
     let channels = app.engine.session().track(id).map_or(1, |t| t.format.channels());
@@ -1030,6 +1041,7 @@ fn effect_menus(ui: &mut Ui, org: &str, fit: Fit, favs: &mut Vec<String>) -> Opt
 
 pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let slot = openpt_mix::INSTRUMENT_SLOT;
+    ui.set_min_width(PLUGIN_MENU_W);
     let search = MenuSearch::show(ui, egui::Id::new(("instrument-search", id.0)), "Search instruments…");
     if search.typing() {
         if let Some(plugin) = plugin_search(ui, &search, Some(true), Fit::Any) {
@@ -1312,7 +1324,8 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: Option<bool>, fi
     hosted.retain(|(p, _)| search.matches(&p.name) || search.matches(&p.vendor));
     hosted.sort_by_cached_key(|(p, format)| (p.name.to_lowercase(), *format));
     let n = built_in.len() + hosted.len();
-    let picked = search.rows(ui, n, 320.0, |ui, i, highlighted| match built_in.get(i) {
+    let tall = (ui.ctx().content_rect().height() - 120.0).max(320.0);
+    let picked = search.rows(ui, n, tall, |ui, i, highlighted| match built_in.get(i) {
         Some(p) => menu_row(ui, highlighted, p.name),
         None => {
             let (p, format) = &hosted[i - built_in.len()];
@@ -1573,6 +1586,7 @@ fn plugin_rows(ui: &mut Ui, items: &[&MenuPlugin], favs: &mut Vec<String>) -> Op
     }
     let max_h = (ui.ctx().content_rect().height() - 80.0).max(160.0);
     let mut picked = None;
+    ui.set_min_width(220.0);
     egui::ScrollArea::vertical().id_salt(("plugin-rows", items.len())).max_height(max_h).show(ui, |ui| {
         for p in items {
             if ui.button(&p.name).clicked() {
@@ -1627,8 +1641,16 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             (Some(_), true) => Rect::from_min_size(r.min, vec2(0.0, 0.0)),
         },
         ui.id().with(("snd-route", id.0, slot)),
-        Sense::click(),
+        if snd.is_some() { Sense::click_and_drag() } else { Sense::click() },
     );
+    if snd.is_some() {
+        route_resp.dnd_set_drag_payload(SendDrag { track: id, slot });
+    }
+    let send_mods = click_mods(ui);
+    let bypass_click = snd.is_some() && (send_mods.command || send_mods.ctrl);
+    if bypass_click && route_resp.clicked() {
+        toggle_send_mute(app, id, slot);
+    }
     route_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Send {}", (b'A' + slot as u8) as char)));
     let mark = if compact { Mark::Arrow } else { Mark::Letter((b'a' + slot as u8) as char) };
     match &snd {
@@ -1636,7 +1658,8 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             let name = route_name(app, &s.target);
             let level = openpt_model::fader_db_to_pos(s.level_db);
             let color = if s.mute { t.mute } else { t.text };
-            used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
+            let faces = if s.mute { t.slot_bypassed } else { t.slot_face };
+            used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let which = (b'A' + slot as u8) as char;
             let shown = app.ui.send_window == Some((id, slot));
             let level_resp = ui.interact(level_r, ui.id().with(("send-value", id.0, slot)), Sense::click_and_drag());
@@ -1644,21 +1667,27 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             if shown {
                 ui.painter().rect_stroke(r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
-            if level_resp.clicked() {
+            if level_resp.drag_started() && ui.input(|i| i.modifiers.alt) {
+                level_resp.dnd_set_drag_payload(SendDrag { track: id, slot });
+            }
+            let carrying = egui::DragAndDrop::has_payload_of_type::<SendDrag>(ui.ctx());
+            if level_resp.clicked() && bypass_click {
+                toggle_send_mute(app, id, slot);
+            } else if level_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
                     let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
                 } else {
                     app.ui.send_window = (!shown).then_some((id, slot));
                 }
             }
-            if level_resp.dragged() {
+            if level_resp.dragged() && !carrying {
                 let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.shift));
                 let db = dragged_send_db(s.level_db, dy, fine);
                 let _ =
                     app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
             }
             let _ = level_resp.clone().on_hover_text(format!(
-                "Send {which} to {name}: {} dB\nClick for the send window · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
+                "Send {which} to {name}: {} dB\nClick for the send window · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · Ctrl-click to mute · drag the letter to move, Alt-drag to copy · right-click for options",
                 db_text(s.level_db)
             ));
             if level_resp.secondary_clicked() {
@@ -1667,7 +1696,21 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
-    if let Some(send) = &snd {
+    if egui::DragAndDrop::has_payload_of_type::<SendDrag>(ui.ctx()) {
+        let drop = ui.interact(r, ui.id().with(("snd-drop", id.0, slot)), Sense::hover());
+        if let Some(src) = drop.dnd_release_payload::<SendDrag>() {
+            let copy = click_mods(ui).alt || ui.input(|i| i.modifiers.alt);
+            let r = app.run("mix.send_transfer", json!({"from_track": src.track.0, "from": src.slot, "to_track": id.0, "to": slot, "copy": copy}));
+            if let Err(e) = r {
+                app.ui.status = e;
+            }
+        }
+        if drop.dnd_hover_payload::<SendDrag>().is_some() {
+            ui.painter().rect_stroke(r, 2.0, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+        }
+    }
+    let skip_menu = bypass_click && route_resp.clicked();
+    if let Some(send) = snd.as_ref().filter(|_| !skip_menu) {
         egui::Popup::menu(&route_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(250.0);
             ui.horizontal(|ui| {
@@ -1688,13 +1731,24 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 ui.close();
             }
         });
-    } else {
+    } else if snd.is_none() {
         egui::Popup::menu(&route_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(250.0);
             ui.strong(format!("Send {} · Choose destination", (b'A' + slot as u8) as char));
             send_route_menu(app, ui, id, slot, None);
         });
     }
+}
+
+pub(crate) fn clear_clips_on_click(app: &mut SoundApp, ui: &Ui, r: Rect, key: (&str, u64)) {
+    if ui.interact(r, ui.id().with(key), Sense::click()).on_hover_text(t!("Click to clear all clip indicators (Alt+C)")).clicked() {
+        let _ = app.run("track.clear_clip_indicators", json!({}));
+    }
+}
+
+fn toggle_send_mute(app: &mut SoundApp, id: TrackId, slot: usize) {
+    let mute = app.engine.session().track(id).and_then(|t| t.mixer.sends.get(slot).cloned().flatten()).is_some_and(|s| s.mute);
+    let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": !mute}));
 }
 
 pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {

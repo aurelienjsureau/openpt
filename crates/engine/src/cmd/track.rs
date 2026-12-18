@@ -614,6 +614,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     let s = e.session_mut();
     let mut out = Vec::new();
+    let mut mono: std::collections::HashMap<(openpt_model::SourceId, usize), openpt_model::SourceId> = std::collections::HashMap::new();
     for t in tracks {
         let Some(src) = s.track(t).cloned() else { continue };
         if src.channels() < 2 || src.kind != TrackKind::Audio {
@@ -630,6 +631,11 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
             for c in &mut clips {
                 c.id = s.new_clip_id();
                 c.name = format!("{}.{suffix}", c.name);
+                if let openpt_model::ClipContent::Audio { source, .. } = &mut c.content
+                    && let Some(m) = mono_source(s, &mut mono, *source, ch, &suffix)
+                {
+                    *source = m;
+                }
             }
             if let (Some(from), Some(at)) = (s.track_index(id), s.track_index(src.id)) {
                 let nt = s.tracks.remove(from);
@@ -647,6 +653,31 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"tracks": out}))
+}
+
+fn mono_source(
+    s: &mut Session,
+    cache: &mut std::collections::HashMap<(openpt_model::SourceId, usize), openpt_model::SourceId>,
+    id: openpt_model::SourceId,
+    ch: usize,
+    suffix: &str,
+) -> Option<openpt_model::SourceId> {
+    if let Some(m) = cache.get(&(id, ch)) {
+        return Some(*m);
+    }
+    let audio = s.pool.get(id)?.clone();
+    if audio.num_channels() < 2 {
+        return None;
+    }
+    let data = audio.channel(ch % audio.num_channels())?.to_vec();
+    let info = s.sources.iter().find(|x| x.id == id)?.clone();
+    let buf = openpt_audio_io::AudioBuffer { sample_rate: audio.sample_rate(), channels: vec![data] };
+    let m = crate::io::add_source(s, &format!("{}.{suffix}", info.name), buf, None, info.format);
+    if let Some(x) = s.sources.iter_mut().find(|x| x.id == m) {
+        x.time_reference = info.time_reference;
+    }
+    cache.insert((id, ch), m);
+    Some(m)
 }
 
 fn flag(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut openpt_model::Track, bool), get: fn(&openpt_model::Track) -> bool) -> Result<Value> {
@@ -1307,6 +1338,28 @@ mod tests {
         assert_eq!(s.track_index(TrackId(ids[0])), Some(at + 1));
         assert_eq!(s.track_index(TrackId(ids[1])), Some(at + 2));
         assert_eq!(s.track(TrackId(ids[1])).unwrap().name, "Gtr.R");
+    }
+
+    #[test]
+    fn split_into_mono_gives_each_track_its_own_channel() {
+        let mut e = Engine::default();
+        let r = e.execute("track.new", &json!({"format": "stereo", "name": "Gtr"})).unwrap();
+        let st = TrackId(r["tracks"][0].as_u64().unwrap());
+        let s = e.session_mut();
+        let src = crate::io::add_source(
+            s,
+            "gtr.wav",
+            openpt_audio_io::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 100], vec![-0.5; 100]] },
+            None,
+            openpt_audio_io::FileFormat::Wav,
+        );
+        let clip = openpt_model::Clip::audio(s.new_clip_id(), "gtr", src, 0, 0, 100);
+        s.track_mut(st).unwrap().playlist_mut().unwrap().clips.push(clip);
+        let r = e.execute("track.split_into_mono", &json!({"tracks": [st.0]})).unwrap();
+        let ids: Vec<TrackId> = r["tracks"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).map(TrackId).collect();
+        let level = |t: TrackId| openpt_mix::render_clips(e.session(), t, openpt_time::Range::new(0, 50))[0][10];
+        assert_eq!(level(ids[0]), 0.25);
+        assert_eq!(level(ids[1]), -0.5);
     }
 
     #[test]

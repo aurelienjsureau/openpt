@@ -20,6 +20,7 @@ pub struct Held {
 pub enum KeyEvent {
     Start { vk: u16, held: Held },
     Pad { key: PadKey, down: bool, held: Held },
+    Plugin { vk: u16, held: Held },
 }
 
 pub mod vk {
@@ -53,7 +54,7 @@ mod imp {
     use super::{Held, KeyEvent, PadKey};
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -109,6 +110,41 @@ mod imp {
             let mut buf = [0u16; 64];
             let n = GetClassNameW(w, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
             String::from_utf16_lossy(&buf[..n]) == "Window Class"
+        }
+    }
+
+    fn class_of(w: HWND) -> String {
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(w, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    }
+
+    fn plugin_front() -> bool {
+        unsafe {
+            let w = GetForegroundWindow();
+            if w.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            let thread = GetWindowThreadProcessId(w, &mut pid);
+            if pid != GetCurrentProcessId() || class_of(w) != "OpenPTVst3Editor" {
+                return false;
+            }
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(thread, &mut info) == 0 {
+                return true;
+            }
+            if info.flags & (GUI_CARETBLINKING | GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0 {
+                return false;
+            }
+            if !info.hwndFocus.is_null() {
+                let focus = class_of(info.hwndFocus).to_ascii_lowercase();
+                if focus.contains("edit") || focus.contains("combobox") {
+                    return false;
+                }
+            }
+            true
         }
     }
 
@@ -188,6 +224,12 @@ mod imp {
                 push(KeyEvent::Pad { key: p, down: false, held: held() });
             }
             return was;
+        }
+        if vk == VK_SPACE && !START_DOWN.load(Ordering::Relaxed) && plugin_front() {
+            if !taken(vk, Some(true)) {
+                push(KeyEvent::Plugin { vk, held: held() });
+            }
+            return true;
         }
         if !ours() {
             return false;

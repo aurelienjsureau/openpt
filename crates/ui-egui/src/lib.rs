@@ -447,6 +447,7 @@ pub struct SoundApp {
     control_rx: Option<Receiver<ControlRequest>>,
     pending_shots: Vec<control::PendingShot>,
     last_rev: u64,
+    last_session_rate: u32,
     fonts_ready: bool,
     fonts_installed: bool,
     theme_applied: Option<bool>,
@@ -550,6 +551,7 @@ impl SoundApp {
             control_rx: None,
             pending_shots: Vec::new(),
             last_rev: 0,
+            last_session_rate: 0,
             fonts_ready: false,
             fonts_installed: false,
             theme_applied: None,
@@ -1330,6 +1332,27 @@ impl SoundApp {
         Ok(())
     }
 
+    fn follow_session_rate(&mut self) {
+        let sr = self.engine.session().sample_rate.hz();
+        if sr == self.last_session_rate {
+            return;
+        }
+        let first = self.last_session_rate == 0;
+        self.last_session_rate = sr;
+        if first && self.engine.session().tracks.is_empty() {
+            return;
+        }
+        let mismatch = self.player.as_ref().is_some_and(|p| !p.silent && p.device_rate != sr);
+        if !mismatch || self.engine.transport.recording {
+            return;
+        }
+        let cfg = openpt_playback::AudioConfig { sample_rate: Some(sr), ..self.ui.audio.clone() };
+        match self.apply_audio_config(cfg) {
+            Ok(()) => self.last_rev = self.engine.revision,
+            Err(e) => self.ui.status = e,
+        }
+    }
+
     pub fn sync_midi_devices(&mut self) {
         if let Some(player) = &self.player {
             let flags = &self.engine.session().edit.flags;
@@ -1746,6 +1769,9 @@ impl SoundApp {
             }
             let snap = &self.meter_snapshot;
             let b = Ballistics::from_prefs(&self.ui);
+            for (_, d) in self.meters.iter_mut().filter(|(id, _)| !snap.tracks.contains_key(*id)) {
+                feed_meter(d, [0.0, 0.0], [0.0, 0.0], 0.0, dt, &b);
+            }
             for (id, m) in &snap.tracks {
                 let d = self.meters.entry(*id).or_default();
                 feed_meter(d, m.peak, m.rms, m.gain_reduction_db, dt, &b);
@@ -1853,6 +1879,7 @@ impl SoundApp {
         self.log_late_blocks();
         self.handle_transport(dt);
         self.sync_automated_params();
+        self.follow_session_rate();
         if self.engine.revision != self.last_rev {
             self.last_rev = self.engine.revision;
             if let Some(p) = &self.player {

@@ -17,6 +17,10 @@ fn quad(mesh: &mut Mesh, r: Rect, [tl, tr, bl, br]: [Color32; 4]) {
     mesh.add_triangle(i + 1, i + 2, i + 3);
 }
 
+pub fn inactive_veil(p: &Painter, r: Rect) {
+    p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(78, 78, 82, 170));
+}
+
 pub fn vgradient(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
     let mut mesh = Mesh::default();
     quad(&mut mesh, r, [top, top, bottom, bottom]);

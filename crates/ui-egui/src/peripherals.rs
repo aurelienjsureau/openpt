@@ -45,6 +45,7 @@ struct Live {
     last_ping: f64,
     last_meter: f64,
     touched: [bool; 8],
+    moved_at: [f64; 8],
     sent: std::collections::HashMap<(u8, &'static str), String>,
 }
 
@@ -70,6 +71,15 @@ fn follow(bank: usize, width: usize, tracks: &[TrackId], anchor: Option<TrackId>
         }
     }
     bank.min(tracks.len().saturating_sub(1))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const FADER_GRACE: f64 = 0.4;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn held(live: &Live, n: u8, now: f64) -> bool {
+    let n = usize::from(n);
+    live.touched.get(n).copied().unwrap_or(false) || live.moved_at.get(n).is_some_and(|t| now - t < FADER_GRACE)
 }
 
 fn strips(app: &SoundApp) -> Vec<TrackId> {
@@ -120,6 +130,7 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
                             last_ping: f64::MIN,
                             last_meter: f64::MIN,
                             touched: [false; 8],
+                            moved_at: [f64::MIN; 8],
                             sent: Default::default(),
                         });
                     }
@@ -152,6 +163,9 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
             let track_at = |n: u8| tracks.get(bank + offset + usize::from(n)).copied();
             match ev {
                 SurfaceEvent::Fader(n, pos) => {
+                    if let Some(at) = live.moved_at.get_mut(usize::from(n)) {
+                        *at = now;
+                    }
                     if let Some(t) = track_at(n) {
                         let db = openpt_model::fader_pos_to_db(pos).clamp(-144.0, 12.0);
                         let _ = app.engine.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), &format!("surface_fader:{}", t.0));
@@ -214,6 +228,13 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
                 SurfaceEvent::Alive => {}
             }
         }
+        for n in 0..8 {
+            let t = live.moved_at[n];
+            if t > f64::MIN && !live.touched[n] && now - t >= FADER_GRACE {
+                live.moved_at[n] = f64::MIN;
+                app.engine.end_merge();
+            }
+        }
         if now - live.last_ping >= 1.0 {
             if let Some(p) = protocol.ping() {
                 live.port.send(&p);
@@ -231,6 +252,7 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
         let strip_count = live.cfg.width().min(8) as u8;
         for n in 0..strip_count {
             let tr = track_at(n).and_then(|t| s.track(t));
+            let hold = held(&live, n, now);
             let mut set = |key: &'static str, value: String, msgs: Vec<Vec<u8>>| {
                 if live.sent.get(&(n, key)) != Some(&value) {
                     live.sent.insert((n, key), value);
@@ -243,7 +265,7 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
             set("value", volume.clone(), protocol.strip_value(n, &volume));
             let pan = tr.and_then(|t| t.mixer.pan.first().copied());
             set("pan", pan.map_or(String::new(), |p| format!("{p:.2}")), pan.map(|p| protocol.pan(n, p)).unwrap_or_default());
-            if !live.touched.get(usize::from(n)).copied().unwrap_or(false) {
+            if !hold {
                 let pos = tr.map_or(0.0, |t| openpt_model::fader_db_to_pos(t.mixer.volume_db));
                 set("fader", format!("{pos:.4}"), protocol.fader(n, pos));
             }

@@ -236,6 +236,8 @@ pub enum Vst3Error {
     Instantiate(String, String),
     #[error("VST3 processing: {0}")]
     Process(String),
+    #[error("VST3 plug-in crashed (exception {0:#010x})")]
+    Crashed(u32),
     #[error("VST3 plugins are not supported on this platform")]
     Unsupported,
 }

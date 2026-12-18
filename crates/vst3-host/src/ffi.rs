@@ -405,6 +405,7 @@ impl Bundle {
             component,
             host,
             bundle: self.clone(),
+            crashed: None,
         };
         let processor = inst.component.cast::<sv::IAudioProcessor>().ok_or_else(|| err("no IAudioProcessor"))?;
         inst.processor = Some(processor);
@@ -1196,9 +1197,35 @@ pub(crate) struct Instance {
     component: ComPtr<sv::IComponent>,
     host: ComWrapper<HostContext>,
     bundle: Arc<Bundle>,
+    crashed: Option<u32>,
 }
 
 unsafe impl Send for Instance {}
+
+pub(crate) fn release_instance(inst: &mut std::mem::ManuallyDrop<Instance>) {
+    if !inst.crashed() {
+        unsafe { std::mem::ManuallyDrop::drop(inst) };
+    }
+}
+
+#[cfg(seh_guard)]
+unsafe extern "C" {
+    fn openpt_guarded_process(f: *const std::ffi::c_void, this: *mut std::ffi::c_void, data: *mut std::ffi::c_void, code: *mut u32) -> i32;
+}
+
+#[cfg(seh_guard)]
+fn guarded_process(p: &ComPtr<sv::IAudioProcessor>, data: &mut sv::ProcessData) -> Result<i32, u32> {
+    let raw = p.as_ptr();
+    let f = unsafe { (*(*raw).vtbl).process };
+    let mut code = 0u32;
+    let r = unsafe { openpt_guarded_process(f as *const std::ffi::c_void, raw.cast(), (data as *mut sv::ProcessData).cast(), &mut code) };
+    if code != 0 { Err(code) } else { Ok(r) }
+}
+
+#[cfg(not(seh_guard))]
+fn guarded_process(p: &ComPtr<sv::IAudioProcessor>, data: &mut sv::ProcessData) -> Result<i32, u32> {
+    Ok(unsafe { p.process(data) })
+}
 
 impl Instance {
     fn processor(&self) -> Option<&ComPtr<sv::IAudioProcessor>> {
@@ -1344,6 +1371,10 @@ impl Instance {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    pub fn crashed(&self) -> bool {
+        self.crashed.is_some()
     }
 
     fn bus_count(&self, media: sv::MediaTypes, dir: sv::BusDirections) -> i32 {
@@ -1561,6 +1592,9 @@ impl Instance {
         project_time: i64,
         transport: Option<&Transport>,
     ) -> Result<(), Vst3Error> {
+        if let Some(code) = self.crashed {
+            return Err(Vst3Error::Crashed(code));
+        }
         if !self.active {
             return Err(Vst3Error::Process("not active".into()));
         }
@@ -1613,7 +1647,15 @@ impl Instance {
             outputEvents: self.out_events.as_com_ref::<sv::IEventList>().map_or(std::ptr::null_mut(), |r| r.as_ptr()),
             processContext: &mut self.context,
         };
-        let r = unsafe { p.process(&mut data) };
+        let r = match guarded_process(&p, &mut data) {
+            Ok(r) => r,
+            Err(code) => {
+                self.crashed = Some(code);
+                self.bundle.mark_leaked();
+                log::error!("plug-in crashed in process (exception {code:#010x}); it is switched off");
+                return Err(Vst3Error::Crashed(code));
+            }
+        };
         self.forward_outputs();
         if ok(r) { Ok(()) } else { Err(Vst3Error::Process(format!("process returned {r}"))) }
     }
@@ -3054,5 +3096,29 @@ mod tests {
         assert_eq!(read_c16(&name), "OpenPT");
         assert!(h.latency_changed.load(Ordering::Relaxed));
         assert_eq!(hex(&[0xAB; 16]), "AB".repeat(16));
+    }
+}
+
+#[cfg(all(test, seh_guard))]
+mod seh_guard_tests {
+    unsafe extern "system" fn crashes(_: *mut std::ffi::c_void, _: *mut std::ffi::c_void) -> i32 {
+        unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u32>(), 1) };
+        0
+    }
+
+    unsafe extern "system" fn works(_: *mut std::ffi::c_void, data: *mut std::ffi::c_void) -> i32 {
+        unsafe { *data.cast::<i32>() = 7 };
+        0
+    }
+
+    #[test]
+    fn a_crash_inside_the_plugin_is_caught() {
+        let mut code = 0u32;
+        let mut v = 0i32;
+        let r = unsafe { super::openpt_guarded_process(crashes as *const _, std::ptr::null_mut(), (&mut v as *mut i32).cast(), &mut code) };
+        assert_eq!((r, code), (-1, 0xC000_0005));
+        code = 0;
+        let r = unsafe { super::openpt_guarded_process(works as *const _, std::ptr::null_mut(), (&mut v as *mut i32).cast(), &mut code) };
+        assert_eq!((r, code, v), (0, 0, 7));
     }
 }

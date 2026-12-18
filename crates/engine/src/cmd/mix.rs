@@ -187,6 +187,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| { remove_sends(e, p, "mix.sends_remove_all", false) }
         ),
         cmd!("mix.send_level", "Send Level", [], None, "{track?, slot, db?, pan?, mute?, pre_fader?}", has_selection, send_level),
+        cmd!(
+            "mix.send_transfer",
+            "Move or Copy Send",
+            [],
+            None,
+            "{from_track, from, to_track, to, copy?: false} — the send (destination, level, pan, mute, pre/post) into another slot, of any track; it replaces what was there",
+            always,
+            send_transfer
+        ),
         cmd!("mix.new_bus", "New Bus", [], None, "{name, format?: stereo}", always, |e, p| {
             let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("mix.new_bus", "`name` required"))?.to_string();
             let fmt = str_param(p, "format").and_then(openpt_model::ChannelFormat::from_id).unwrap_or(openpt_model::ChannelFormat::Stereo);
@@ -597,6 +606,35 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if let Some(slot) = s.track_mut(to_t).and_then(|t| t.mixer.inserts.get_mut(to)) {
         *slot = Some(ins);
+    }
+    Ok(json!({}))
+}
+
+fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "mix.send_transfer";
+    let from_t = track_param(e, id, p, "from_track")?.ok_or_else(|| bad(id, "`from_track` required"))?;
+    let to_t = track_param(e, id, p, "to_track")?.ok_or_else(|| bad(id, "`to_track` required"))?;
+    let from = slot_of(p, "from", SEND_SLOTS).ok_or_else(|| bad(id, "`from` slot"))?;
+    let to = slot_of(p, "to", SEND_SLOTS).ok_or_else(|| bad(id, "`to` slot"))?;
+    let copy = bool_or(p, "copy", false);
+    if from_t == to_t && from == to {
+        return Ok(json!({}));
+    }
+    let s = e.session_mut();
+    let send = s.track(from_t).and_then(|t| t.mixer.sends.get(from).cloned().flatten()).ok_or_else(|| bad(id, "no send in that slot"))?;
+    let dest = s.track(to_t).ok_or_else(|| bad(id, "no such track"))?;
+    let basic_folder = dest.kind == openpt_model::TrackKind::Folder && dest.mixer.input == openpt_model::Route::None;
+    if basic_folder || matches!(dest.kind, openpt_model::TrackKind::Midi | openpt_model::TrackKind::Vca | openpt_model::TrackKind::Video) {
+        return Err(bad(id, "that track has no sends"));
+    }
+    if dest.mixer.input == send.target {
+        return Err(bad(id, "that track listens to this bus: the send would feed itself"));
+    }
+    if !copy && let Some(slot) = s.track_mut(from_t).and_then(|t| t.mixer.sends.get_mut(from)) {
+        *slot = None;
+    }
+    if let Some(slot) = s.track_mut(to_t).and_then(|t| t.mixer.sends.get_mut(to)) {
+        *slot = Some(send);
     }
     Ok(json!({}))
 }
@@ -1296,6 +1334,32 @@ mod tests {
         let delay = e.session().busses.iter().find(|b| b.name == "Delay").unwrap().id;
         assert_eq!(sl.target, openpt_model::Route::Bus(delay));
         assert_eq!((sl.level_db, sl.pan, sl.mute, sl.pre_fader), (-9.0, 0.5, true, true));
+    }
+
+    #[test]
+    fn a_send_is_moved_or_copied_to_another_slot() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 2, "name": "Gtr", "format": "mono"})).unwrap();
+        let ids: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
+        e.execute("mix.send", &json!({"track": ids[0], "slot": 0, "bus": "Verb", "level_db": -7.0})).unwrap();
+        e.execute("mix.send_transfer", &json!({"from_track": ids[0], "from": 0, "to_track": ids[1], "to": 2, "copy": true})).unwrap();
+        let sends = |e: &Engine, k: usize| e.session().tracks[k].mixer.sends.clone();
+        assert_eq!(sends(&e, 0)[0].as_ref().unwrap().level_db, -7.0);
+        assert_eq!(sends(&e, 1)[2], sends(&e, 0)[0]);
+        e.execute("mix.send_transfer", &json!({"from_track": ids[0], "from": 0, "to_track": ids[0], "to": 4})).unwrap();
+        assert!(sends(&e, 0)[0].is_none());
+        assert_eq!(sends(&e, 0)[4].as_ref().unwrap().level_db, -7.0);
+        assert!(e.execute("mix.send_transfer", &json!({"from_track": ids[0], "from": 0, "to_track": ids[1], "to": 0})).is_err());
+    }
+
+    #[test]
+    fn a_send_is_not_copied_onto_the_track_that_listens_to_its_bus() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();
+        let gtr = e.session().tracks[0].id.0;
+        e.execute("mix.route_to_new_aux", &json!({"tracks": [gtr], "name": "Verb", "send_slot": 0})).unwrap();
+        let aux = e.session().track_by_name("Verb").unwrap().id.0;
+        assert!(e.execute("mix.send_transfer", &json!({"from_track": gtr, "from": 0, "to_track": aux, "to": 0, "copy": true})).is_err());
     }
 
     #[test]

@@ -61,6 +61,10 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         match e {
             HookEvent::Start { key, held } => start_chord(app, key, held),
             HookEvent::Pad { key, down, held } => pad(app, key, down, held),
+            HookEvent::Plugin { key, held } => {
+                let mods = Modifiers { ctrl: held.ctrl, command: held.ctrl, shift: held.shift, alt: held.alt, mac_cmd: false };
+                dispatch(app, key, mods, false);
+            }
         }
     }
     let events: Vec<(Key, Modifiers)> = ctx.input(|i| {

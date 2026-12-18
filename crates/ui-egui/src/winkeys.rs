@@ -5,6 +5,7 @@ pub use openpt_vst3_host::keyhook::{Held, PadKey};
 pub enum HookEvent {
     Start { key: egui::Key, held: Held },
     Pad { key: PadKey, down: bool, held: Held },
+    Plugin { key: egui::Key, held: Held },
 }
 
 pub fn install() {
@@ -26,6 +27,7 @@ pub(crate) fn drain() -> Vec<HookEvent> {
         .filter_map(|e| match e {
             KeyEvent::Start { vk, held } => main_key(vk).map(|key| HookEvent::Start { key, held }),
             KeyEvent::Pad { key, down, held } => Some(HookEvent::Pad { key, down, held }),
+            KeyEvent::Plugin { vk, held } => main_key(vk).map(|key| HookEvent::Plugin { key, held }),
         })
         .collect()
 }

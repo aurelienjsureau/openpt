@@ -1,3 +1,4 @@
+use crate::Vst3Error;
 use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND};
 use openpt_dsp::{Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ enum Mapping {
 }
 
 pub struct Vst3Plugin {
-    inst: Instance,
+    inst: std::mem::ManuallyDrop<Instance>,
     info: &'static PluginInfo,
     ids: Vec<u32>,
     maps: Vec<Mapping>,
@@ -94,7 +95,7 @@ impl Vst3Plugin {
             ara: None,
             ids,
             maps,
-            inst,
+            inst: std::mem::ManuallyDrop::new(inst),
         };
         let values: Vec<f32> = (0..p.ids.len())
             .map(|i| {
@@ -160,6 +161,12 @@ impl Vst3Plugin {
         }
         let pos = self.notes.iter().rposition(|q| q.time() <= e.time()).map_or(0, |i| i + 1);
         self.notes.insert(pos, e);
+    }
+}
+
+impl Drop for Vst3Plugin {
+    fn drop(&mut self) {
+        crate::ffi::release_instance(&mut self.inst);
     }
 }
 
@@ -473,6 +480,12 @@ impl Vst3Plugin {
                             dst.copy_from_slice(src);
                         }
                     }
+                }
+                Err(Vst3Error::Crashed(_)) => {
+                    for c in io.iter_mut().take(ch) {
+                        c.iter_mut().take(frames).for_each(|x| *x = f32::NAN);
+                    }
+                    return;
                 }
                 Err(e) => log::debug!("{}: {e}", self.info.id),
                 _ => {}
