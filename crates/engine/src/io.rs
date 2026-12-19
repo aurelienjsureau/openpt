@@ -962,17 +962,24 @@ pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
     write_session(e.session(), path, false).map(|(_, n, _)| n)
 }
 
-pub fn store_ara_edits(s: &mut Session) {
+pub(crate) fn ara_edits() -> Vec<(String, String)> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    for (k, bytes) in openpt_vst3_host::ara_store_documents() {
-        let text = openpt_model::b64::encode(&bytes);
+    {
+        openpt_vst3_host::ara_store_documents().into_iter().map(|(k, bytes)| (k, openpt_model::b64::encode(&bytes))).collect()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        Vec::new()
+    }
+}
+
+pub(crate) fn merge_ara_edits(s: &mut Session, edits: Vec<(String, String)>) {
+    for (k, text) in edits {
         match s.ara_archives.iter_mut().find(|(f, _)| *f == k) {
             Some(e) => e.1 = text,
             None => s.ara_archives.push((k, text)),
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = s;
 }
 
 fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
@@ -983,7 +990,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let audio_dir = dir.join("Audio Files");
     let mut s = session.clone();
     let from = s.folder.clone();
-    store_ara_edits(&mut s);
+    merge_ara_edits(&mut s, ara_edits());
     let same_dir = from.as_deref().is_some_and(|f| same_path(f, &dir));
     let mut written = 0;
     let shared_paths: Vec<bool> = {

@@ -1190,3 +1190,14 @@ crashed while saving. The session is saved, but not this plug-in's latest ARA ed
 crashed in the background and no longer works. Your session was autosaved: save it, then restart OpenPT.	a planté en arrière-plan et ne marche plus. Votre session a été sauvegardée automatiquement : enregistrez-la, puis redémarrez OpenPT.
 crashed in the background and no longer works. Save your session, then restart OpenPT.	a planté en arrière-plan et ne marche plus. Enregistrez votre session, puis redémarrez OpenPT.
 Plug-in crashed	Un plugin a planté
+Delete…	Supprimer…
+Delete this session?	Supprimer cette session ?
+The whole session folder, with its audio files	Tout le dossier de la session, avec ses fichiers audio
+The session file only	Le fichier de session seulement
+This folder also contains:	Ce dossier contient aussi :
+Only the session file is deleted: its folder is kept, with the audio files.	Seul le fichier de session est supprimé : son dossier est gardé, avec les fichiers audio.
+Move to Recycle Bin	Mettre à la corbeille
+Only Remove from This List	Retirer seulement de cette liste
+Keep Session	Garder la session
+This session is open. Close it first.	Cette session est ouverte. Ferme-la d'abord.
+Deleting isn't available here.	La suppression n'est pas disponible ici.

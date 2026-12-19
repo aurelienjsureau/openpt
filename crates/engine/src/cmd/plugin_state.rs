@@ -57,6 +57,47 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"bytes": n}))
 }
 
+impl Engine {
+    pub fn store_plugin_states(&mut self, states: Vec<(TrackId, Option<usize>, String)>) -> usize {
+        let insert = |t: &openpt_model::Track, slot: Option<usize>| match slot {
+            Some(i) => t.mixer.inserts.get(i).and_then(Option::as_ref).map(|x| x.state.clone()),
+            None => t.instrument.as_ref().map(|x| x.state.clone()),
+        };
+        let changed: Vec<_> = states
+            .into_iter()
+            .filter(|(t, slot, state)| {
+                self.session().track(*t).and_then(|t| insert(t, *slot)).is_some_and(|old| old.as_deref() != Some(state.as_str()))
+            })
+            .collect();
+        if changed.is_empty() {
+            return 0;
+        }
+        let n = changed.len();
+        let s = self.session_mut();
+        for (t, slot, state) in changed {
+            let Some(tr) = s.track_mut(t) else { continue };
+            let ins = match slot {
+                Some(i) => tr.mixer.inserts.get_mut(i).and_then(Option::as_mut),
+                None => tr.instrument.as_mut(),
+            };
+            if let Some(ins) = ins {
+                ins.state = Some(state);
+            }
+        }
+        n
+    }
+
+    pub fn store_ara_edits(&mut self) -> bool {
+        let edits = crate::io::ara_edits();
+        let s = self.session();
+        if edits.iter().all(|e| s.ara_archives.contains(e)) {
+            return false;
+        }
+        crate::io::merge_ara_edits(self.session_mut(), edits);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Engine;
@@ -88,6 +129,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         e.execute("mix.insert_state", &json!({"track": t, "slot": 2, "state": null})).unwrap();
         assert_eq!(e.session().tracks[0].mixer.inserts[2].as_ref().unwrap().state, None);
+    }
+
+    #[test]
+    fn a_batch_of_states_is_one_change_and_none_when_nothing_moved() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        let t = e.session().tracks[0].id;
+        for slot in 0..2 {
+            e.execute("mix.insert", &json!({"track": t.0, "plugin": "gain", "slot": slot})).unwrap();
+        }
+        let states = || vec![(t, Some(0), b64::encode(b"one")), (t, Some(1), b64::encode(b"two")), (t, Some(5), b64::encode(b"empty slot"))];
+        let before = e.revision;
+        assert_eq!(e.store_plugin_states(states()), 2);
+        assert_eq!(e.revision, before + 1);
+        assert_eq!(e.session().tracks[0].mixer.inserts[1].as_ref().unwrap().state_bytes().unwrap(), b"two");
+        assert_eq!(e.store_plugin_states(states()), 0);
+        assert_eq!(e.revision, before + 1);
     }
 
     #[test]

@@ -1,11 +1,11 @@
 use crate::SoundApp;
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const MAX_RECENT: usize = 10;
 const EXISTS_TTL: f64 = 3.0;
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     if cfg!(windows) {
         let norm = |s: &str| s.replace('/', "\\").to_lowercase();
         norm(a) == norm(b)
@@ -22,6 +22,61 @@ pub fn note(list: &mut Vec<String>, path: &str) -> bool {
     list.insert(0, path.to_string());
     list.truncate(MAX_RECENT);
     true
+}
+
+const SESSION_FOLDERS: [&str; 6] = ["Audio Files", "Backups", "Session File Backups", "Video Files", "Bounced Files", "Rendered Files"];
+const HIDDEN_FILES: [&str; 3] = ["desktop.ini", "thumbs.db", ".ds_store"];
+
+fn is_session(p: &Path) -> bool {
+    p.extension().and_then(|x| x.to_str()).is_some_and(|x| ["openpt", "ptx", "ptxt"].contains(&x.to_ascii_lowercase().as_str()))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Deletion {
+    pub path: String,
+    pub folder: Option<PathBuf>,
+    pub others: Vec<String>,
+    pub whole: bool,
+}
+
+impl Deletion {
+    pub fn plan(path: &str) -> Deletion {
+        let mut plan = Deletion { path: path.to_string(), folder: None, others: Vec::new(), whole: false };
+        let file = Path::new(path);
+        let Some(dir) = file.parent() else { return plan };
+        let named = |p: &Path, stem: bool| {
+            let n = if stem { p.file_stem() } else { p.file_name() };
+            n.map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+        };
+        if named(dir, false).is_empty() || named(dir, false) != named(file, true) {
+            return plan;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return plan };
+        let mut sessions = 0;
+        for p in entries.flatten().map(|e| e.path()) {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if p.is_file() && is_session(&p) {
+                sessions += 1;
+            } else if p.is_dir() && SESSION_FOLDERS.iter().any(|f| f.eq_ignore_ascii_case(&name))
+                || HIDDEN_FILES.contains(&name.to_lowercase().as_str())
+            {
+            } else {
+                plan.others.push(name);
+            }
+        }
+        if sessions == 1 {
+            plan.others.sort();
+            plan.whole = plan.others.is_empty();
+            plan.folder = Some(dir.to_path_buf());
+        } else {
+            plan.others.clear();
+        }
+        plan
+    }
+
+    pub fn target(&self) -> PathBuf {
+        self.folder.clone().filter(|_| self.whole).unwrap_or_else(|| PathBuf::from(&self.path))
+    }
 }
 
 fn label(path: &str) -> String {
@@ -44,6 +99,27 @@ impl SoundApp {
         {
             self.recent_changed = true;
         }
+    }
+
+    pub(crate) fn forget_recent(&mut self, path: &str) {
+        self.ui.recent_sessions.retain(|p| !same(p, path));
+        self.recent_changed = true;
+    }
+
+    pub(crate) fn is_open_session(&self, path: &str) -> bool {
+        self.engine.path.as_deref().is_some_and(|p| same(p, path))
+    }
+
+    pub(crate) fn delete_session(&mut self, plan: &Deletion) -> Result<(), String> {
+        if self.is_open_session(&plan.path) {
+            return Err(t!("This session is open. Close it first.").into());
+        }
+        let trash = self.services.trash.as_ref().ok_or_else(|| t!("Deleting isn't available here.").to_string())?;
+        let target = plan.target();
+        trash(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+        log::info!("moved to the recycle bin: {}", target.display());
+        self.forget_recent(&plan.path);
+        Ok(())
     }
 
     pub fn take_recent_changed(&mut self) -> bool {
@@ -111,6 +187,64 @@ mod tests {
         assert_eq!(l.len(), MAX_RECENT);
         assert_eq!(l.first().map(String::as_str), Some("19.openpt"));
         assert!(!note(&mut l, ""), "an empty path is never recorded");
+    }
+
+    fn session_folder(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("openpt-delete-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Mix");
+        std::fs::create_dir_all(dir.join("Audio Files")).unwrap();
+        std::fs::write(dir.join("Mix.openpt"), "{}").unwrap();
+        (root, dir)
+    }
+
+    #[test]
+    fn a_folder_is_only_offered_when_it_belongs_to_the_session() {
+        let (root, dir) = session_folder("plan");
+        let file = dir.join("Mix.openpt").to_string_lossy().into_owned();
+        assert_eq!(Deletion::plan(&file).target(), dir);
+
+        std::fs::write(dir.join("Final.mp3"), "x").unwrap();
+        let p = Deletion::plan(&file);
+        assert_eq!((p.target(), p.folder.is_some()), (PathBuf::from(&file), true));
+        assert_eq!(p.others, ["Final.mp3"]);
+
+        std::fs::write(dir.join("Mix 2.openpt"), "{}").unwrap();
+        assert_eq!(Deletion::plan(&file).folder, None, "another session uses the same audio");
+
+        let loose = root.join("Loose.openpt");
+        std::fs::write(&loose, "{}").unwrap();
+        assert_eq!(Deletion::plan(&loose.to_string_lossy()).folder, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleting_goes_through_the_trash_and_never_takes_the_open_session() {
+        let (root, dir) = session_folder("run");
+        let file = dir.join("Mix.openpt").to_string_lossy().into_owned();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&sent);
+        let trash = move |p: &Path| {
+            log.borrow_mut().push(p.to_path_buf());
+            if log.borrow().len() == 1 { Err("in use".to_string()) } else { Ok(()) }
+        };
+        let services = crate::Services { trash: Some(Box::new(trash)), ..Default::default() };
+        let mut app = SoundApp::new(openpt_engine::Engine::default(), None, services);
+        app.ui.recent_sessions = vec![file.clone(), "other.openpt".into()];
+        let plan = Deletion::plan(&file);
+
+        app.engine.path = Some(file.clone());
+        assert!(app.delete_session(&plan).is_err());
+        assert!(sent.borrow().is_empty());
+
+        app.engine.path = None;
+        assert!(app.delete_session(&plan).is_err());
+        assert_eq!(app.ui.recent_sessions.len(), 2, "a failed delete keeps the entry");
+        app.delete_session(&plan).unwrap();
+        assert_eq!(*sent.borrow(), [dir.clone(), dir]);
+        assert_eq!(app.ui.recent_sessions, ["other.openpt"]);
+        assert!(app.take_recent_changed());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

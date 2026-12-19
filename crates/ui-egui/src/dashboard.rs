@@ -1,4 +1,5 @@
 use crate::SoundApp;
+use crate::recent::Deletion;
 use crate::theme::{Tokens, bold};
 use egui::vec2;
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ struct Draft {
     bit_depth: String,
     dir: String,
     picked: Option<usize>,
+    deleting: Option<Deletion>,
     error: String,
 }
 
@@ -124,14 +126,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         bit_depth: "24".into(),
         dir: default_dir(app),
         picked: None,
+        deleting: None,
         error: String::new(),
     });
     let mut close = false;
     let mut run: Option<(&'static str, Value)> = None;
     let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        close = true;
+        close = d.deleting.take().is_none();
     }
+    let mut forget = None;
+    let mut delete = None;
     let now = ctx.input(|i| i.time);
     let exists = app.recent_exists(now);
     egui::Modal::new(egui::Id::new("dashboard")).show(ctx, |ui| {
@@ -147,6 +152,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     for (tab, label) in [(Tab::Create, "Create"), (Tab::Recent, "Recent")] {
                         if ui.add(egui::Button::selectable(d.tab == tab, label).min_size(vec2(110.0, 28.0))).clicked() {
                             d.tab = tab;
+                            d.deleting = None;
                         }
                     }
                 });
@@ -216,6 +222,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                             };
                             ui.label(egui::RichText::new(note).small().color(t.text_dim));
                         }
+                        Tab::Recent if d.deleting.is_some() => confirm_delete(ui, &mut d, &mut forget, &mut delete),
                         Tab::Recent => {
                             if app.ui.recent_sessions.is_empty() {
                                 ui.label(egui::RichText::new(t!("No recent sessions.")).color(t.text_dim));
@@ -227,8 +234,28 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                     let name = p.file_stem().and_then(|n| n.to_str()).unwrap_or(path);
                                     let text = if here { name.to_string() } else { format!("{name}  (missing)") };
                                     let r = ui
-                                        .add_enabled(here, egui::Button::selectable(d.picked == Some(i), text).min_size(vec2(460.0, 24.0)))
-                                        .on_hover_text(path.as_str());
+                                        .horizontal(|ui| {
+                                            let r = ui
+                                                .add_enabled(
+                                                    here,
+                                                    egui::Button::selectable(d.picked == Some(i), text).truncate().min_size(vec2(390.0, 24.0)),
+                                                )
+                                                .on_hover_text(path.as_str());
+                                            if !here {
+                                                if ui.small_button(t!("Remove")).clicked() {
+                                                    forget = Some(path.clone());
+                                                }
+                                            } else if ui
+                                                .add_enabled(!app.is_open_session(path), egui::Button::new(t!("Delete…")).small())
+                                                .on_disabled_hover_text(t!("This session is open. Close it first."))
+                                                .clicked()
+                                            {
+                                                d.deleting = Some(Deletion::plan(path));
+                                                d.error.clear();
+                                            }
+                                            r
+                                        })
+                                        .inner;
                                     if r.clicked() {
                                         d.picked = Some(i);
                                     }
@@ -250,7 +277,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             crate::widgets::checkbox(ui, &mut app.ui.dashboard_at_startup, "Show on startup");
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ok = if d.tab == Tab::Create { "Create" } else { "Open" };
-                let enabled = d.tab == Tab::Create || d.picked.is_some();
+                let enabled = d.tab == Tab::Create || (d.picked.is_some() && d.deleting.is_none());
                 if ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(ok).strong()).fill(t.accent)).clicked() || (enter && enabled) {
                     run = match d.tab {
                         Tab::Create => Some(("session.new", create_params(&d))),
@@ -269,6 +296,16 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             });
         });
     });
+    if let Some(plan) = delete {
+        match app.delete_session(&plan) {
+            Ok(()) => (d.deleting, d.picked) = (None, None),
+            Err(e) => d.error = e,
+        }
+    }
+    if let Some(path) = forget {
+        app.forget_recent(&path);
+        (d.deleting, d.picked) = (None, None);
+    }
     if let Some((cmd, params)) = run {
         match crate::dialogs::run_or_ask(app, cmd, params) {
             Ok(_) => {
@@ -287,6 +324,43 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ctx.data_mut(|m| m.remove::<Draft>(draft_id()));
     } else {
         ctx.data_mut(|m| m.insert_temp(draft_id(), d));
+    }
+}
+
+fn confirm_delete(ui: &mut egui::Ui, d: &mut Draft, forget: &mut Option<String>, delete: &mut Option<Deletion>) {
+    let Some(plan) = &mut d.deleting else { return };
+    let t = Tokens::current();
+    let name = Path::new(&plan.path).file_stem().map_or_else(|| plan.path.clone(), |n| n.to_string_lossy().into_owned());
+    let mut cancel = false;
+    ui.label(egui::RichText::new(t!("Delete this session?")).font(bold(14.0)));
+    ui.label(egui::RichText::new(name).strong());
+    ui.add_space(8.0);
+    if plan.folder.is_some() {
+        ui.radio_value(&mut plan.whole, true, t!("The whole session folder, with its audio files"));
+        ui.radio_value(&mut plan.whole, false, t!("The session file only"));
+        if plan.whole && !plan.others.is_empty() {
+            let shown = plan.others.iter().take(4).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let more = if plan.others.len() > 4 { format!(" (+{})", plan.others.len() - 4) } else { String::new() };
+            ui.colored_label(t.rec, format!("{} {shown}{more}", t!("This folder also contains:")));
+        }
+    } else {
+        ui.label(t!("Only the session file is deleted: its folder is kept, with the audio files."));
+    }
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(plan.target().display().to_string()).small().color(t.text_dim));
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if ui.button(t!("Move to Recycle Bin")).clicked() {
+            *delete = Some(plan.clone());
+        }
+        if ui.button(t!("Only Remove from This List")).clicked() {
+            *forget = Some(plan.path.clone());
+        }
+        cancel = ui.button(t!("Keep Session")).clicked();
+    });
+    if cancel {
+        d.deleting = None;
+        d.error.clear();
     }
 }
 
@@ -328,6 +402,7 @@ mod tests {
             bit_depth: "32f".into(),
             dir: dir.to_string_lossy().into_owned(),
             picked: None,
+            deleting: None,
             error: String::new(),
         };
         let mut e = openpt_engine::Engine::default();

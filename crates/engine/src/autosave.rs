@@ -112,7 +112,8 @@ impl Writer {
                 }
                 Ok(Job::Keep) => {
                     self.write_pending();
-                    if let Some(a) = &self.folder
+                    if self.written.is_ok()
+                        && let Some(a) = &self.folder
                         && let Err(e) = keep_copy(&self.root, &a.dir)
                     {
                         report(&self.failure, e.to_string());

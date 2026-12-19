@@ -108,3 +108,32 @@ fn ago(secs: u64) -> String {
     };
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
+
+#[cfg(test)]
+mod autosave_tests {
+    use crate::{Services, SoundApp};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_timed_autosave_keeps_a_copy_without_waiting_for_the_disk() {
+        let root = std::env::temp_dir().join(format!("openpt-timed-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = SoundApp::new(openpt_engine::demo::demo_engine(), None, Services::default());
+        app.autosave_dir = Some(root.clone());
+        app.run("mix.mute", serde_json::json!({"track": "Kick"})).unwrap();
+        let Some(past) = Instant::now().checked_sub(Duration::from_secs(600)) else { return };
+        app.last_autosave = Some(past);
+        let ctx = egui::Context::default();
+        app.autosave(&ctx);
+        assert!(app.state_sweep.is_none());
+        let end = Instant::now() + Duration::from_secs(10);
+        while openpt_engine::autosave::history(&root).is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(openpt_engine::autosave::history(&root).len(), 1);
+        app.release_autosave(false);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(root.with_file_name(format!("{} History", root.file_name().unwrap().to_string_lossy())));
+    }
+}

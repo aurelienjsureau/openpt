@@ -257,6 +257,7 @@ pub struct Services {
     pub pick_audio: Option<Box<dyn Fn() -> Vec<String>>>,
     pub pick_save: Option<Box<dyn Fn(&str, &str) -> Option<String>>>,
     pub pick_folder: Option<Box<dyn Fn(&str) -> Option<String>>>,
+    pub trash: Option<Box<dyn Fn(&std::path::Path) -> Result<(), String>>>,
 }
 
 pub fn preset_folder_name(plugin: &str) -> String {
@@ -426,6 +427,8 @@ pub struct SoundApp {
     pub autosave_dir: Option<std::path::PathBuf>,
     autosaver: Option<openpt_engine::autosave::Autosaver>,
     autosaved_rev: u64,
+    state_sweep: Option<Vec<(TrackId, usize)>>,
+    ara_unsaved: bool,
     pub leftovers: Vec<openpt_engine::autosave::Leftover>,
     pub autosave_history: Option<Vec<openpt_engine::autosave::Leftover>>,
     panic_rev: u64,
@@ -493,6 +496,12 @@ fn automation_step_due(pos: Samples, last: Samples, step: Samples) -> bool {
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+const SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+
+fn captured(t: TrackId, slot: usize, data: &[u8]) -> (TrackId, Option<usize>, String) {
+    (t, (slot != openpt_mix::INSTRUMENT_SLOT).then_some(slot), openpt_model::b64::encode(data))
+}
+
 impl SoundApp {
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
         SoundApp {
@@ -535,6 +544,8 @@ impl SoundApp {
             autosave_dir: None,
             autosaver: None,
             autosaved_rev: 0,
+            state_sweep: None,
+            ara_unsaved: false,
             leftovers: Vec::new(),
             autosave_history: None,
             panic_rev: 0,
@@ -885,13 +896,26 @@ impl SoundApp {
 
     pub fn capture_plugin_states(&mut self) {
         let Some(p) = &self.player else { return };
-        for (t, slot, data) in p.capture_states() {
-            let slot = if slot == openpt_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
-            let state = openpt_model::b64::encode(&data);
-            if let Err(e) = self.engine.execute("mix.insert_state", &json!({"track": t.0, "slot": slot, "state": state})) {
-                log::warn!("storing plugin state: {e}");
+        let states = p.capture_states().into_iter().map(|(t, slot, data)| captured(t, slot, &data)).collect();
+        self.engine.store_plugin_states(states);
+    }
+
+    fn sweep_plugin_states(&mut self, mut left: Vec<(TrackId, usize)>, budget: std::time::Duration) -> Vec<(TrackId, usize)> {
+        let Some(p) = &self.player else { return Vec::new() };
+        let started = std::time::Instant::now();
+        let mut states = Vec::new();
+        while let Some((t, slot)) = left.pop() {
+            let one = std::time::Instant::now();
+            states.extend(p.capture_state(t, slot).map(|data| captured(t, slot, &data)));
+            if one.elapsed().as_millis() >= 50 {
+                log::warn!("slow plugin state: track {} slot {slot} took {} ms", t.0, one.elapsed().as_millis());
+            }
+            if started.elapsed() >= budget {
+                break;
             }
         }
+        self.engine.store_plugin_states(states);
+        left
     }
 
     pub(crate) fn touch_param(&mut self, t: TrackId, slot: usize, param: &str, value: f32) {
@@ -1243,19 +1267,35 @@ impl SoundApp {
         }
     }
 
-    fn autosave(&mut self) {
+    fn autosave(&mut self, ctx: &egui::Context) {
         let Some(dir) = self.autosave_dir.clone() else { return };
-        let last = *self.last_autosave.get_or_insert_with(std::time::Instant::now);
-        let every = u64::from(self.ui.autosave_minutes.clamp(1, 120)) * 60;
-        if !self.ui.autosave_enabled || last.elapsed().as_secs() < every || !self.engine.is_dirty() || self.engine.transport.recording {
+        let left = match self.state_sweep.take() {
+            Some(left) => left,
+            None => {
+                let last = *self.last_autosave.get_or_insert_with(std::time::Instant::now);
+                let every = u64::from(self.ui.autosave_minutes.clamp(1, 120)) * 60;
+                if !self.ui.autosave_enabled || last.elapsed().as_secs() < every || !self.engine.is_dirty() {
+                    return;
+                }
+                self.player.as_ref().map(Player::state_keys).unwrap_or_default()
+            }
+        };
+        if self.engine.transport.recording {
             return;
         }
         self.last_autosave = Some(std::time::Instant::now());
-        self.capture_plugin_states();
-        self.capture_ara_edits();
-        if self.autosave_to(&dir)
-            && let Some(w) = &self.autosaver
-        {
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        let left = self.sweep_plugin_states(left, if minimized { std::time::Duration::MAX } else { SWEEP_BUDGET });
+        if !left.is_empty() {
+            self.state_sweep = Some(left);
+            ctx.request_repaint();
+            return;
+        }
+        if self.ara_unsaved || self.player.as_ref().is_some_and(Player::any_editor_open) {
+            self.capture_ara_edits();
+        }
+        self.queue_autosave(dir);
+        if let Some(w) = &self.autosaver {
             w.keep();
         }
     }
@@ -1290,6 +1330,7 @@ impl SoundApp {
 
     fn notice_ara_edits(&mut self) {
         let edited = openpt_mix::ara_take_edited();
+        self.ara_unsaved |= edited;
         if edited && self.player.as_ref().is_some_and(Player::any_editor_open) {
             self.ara_edited_at = Some(std::time::Instant::now());
         }
@@ -1301,8 +1342,14 @@ impl SoundApp {
 
     fn capture_ara_edits(&mut self) {
         if !openpt_mix::ara_bindings().is_empty() {
-            openpt_engine::io::store_ara_edits(self.engine.session_mut());
+            let started = std::time::Instant::now();
+            self.engine.store_ara_edits();
+            let took = started.elapsed().as_millis();
+            if took >= 50 {
+                log::warn!("slow ARA store: {took} ms");
+            }
         }
+        self.ara_unsaved = false;
     }
 
     fn queue_autosave(&mut self, root: std::path::PathBuf) {
@@ -1326,6 +1373,7 @@ impl SoundApp {
     }
 
     fn release_autosave(&mut self, keep: bool) {
+        self.state_sweep = None;
         if let Some(w) = &self.autosaver {
             w.close(keep);
         }
@@ -2008,7 +2056,7 @@ impl SoundApp {
         }
         self.autosave_changes();
         self.write_automation(ctx);
-        self.autosave();
+        self.autosave(ctx);
         if self.recorder.is_none()
             && !self.recorder_failed
             && self.engine.session().tracks.iter().any(|t| {
@@ -2284,6 +2332,10 @@ mod tests {
         let hidden = egui::ViewportInfo { minimized: Some(true), ..Default::default() };
         let raw = egui::RawInput { viewports: [(egui::ViewportId::ROOT, hidden)].into_iter().collect(), ..Default::default() };
         let _ = egui::Context::default().run_logic(&raw, |ctx| app.logic(ctx));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.latest_autosave().is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(app.latest_autosave().is_some());
         let _ = std::fs::remove_dir_all(dir);
     }

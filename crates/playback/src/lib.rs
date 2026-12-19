@@ -1148,6 +1148,10 @@ impl Player {
         self.side().capture_states()
     }
 
+    pub fn state_keys(&self) -> Vec<(TrackId, usize)> {
+        self.side().states.keys().copied().collect()
+    }
+
     pub fn capture_state(&self, track: TrackId, slot: usize) -> Option<Vec<u8>> {
         self.side().capture_state((track, slot))
     }

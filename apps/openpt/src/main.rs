@@ -209,6 +209,7 @@ fn services() -> Services {
             }
             d.save_file().map(|p| p.to_string_lossy().into_owned())
         })),
+        trash: Some(Box::new(|p: &std::path::Path| trash::delete(p).map_err(|e| e.to_string()))),
         pick_folder: Some(Box::new(|start: &str| {
             rfd::FileDialog::new().set_directory(start).pick_folder().map(|p| p.to_string_lossy().into_owned())
         })),
