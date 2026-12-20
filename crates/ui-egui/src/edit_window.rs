@@ -1336,12 +1336,14 @@ fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, sele
             kept.binary_search(&track.id).is_err()
         };
         let vca_solo = !m.solo && openpt_mix::soloed(s, track);
-        let vca_mute = !m.mute && openpt_mix::vca_chain(s, track).any(|v| v.mixer.mute);
+        let now = app.position();
+        let muted = openpt_mix::muted_at(track, now);
+        let vca_mute = !muted && openpt_mix::vca_chain(s, track).any(|v| openpt_mix::muted_at(v, now));
         let keys = [
             (HeaderKey::Rec, m.record_arm, false, "mix.record_arm", records),
             (HeaderKey::Input, m.input_monitor, false, "mix.input_monitor", records),
             (HeaderKey::Solo, m.solo, vca_solo, "mix.solo", mixes),
-            (HeaderKey::Mute, m.mute, implied || vca_mute, "mix.mute", mixes),
+            (HeaderKey::Mute, muted, implied || vca_mute, "mix.mute", mixes),
         ];
         for (i, (key, lit, implied, cmd, shown)) in keys.into_iter().enumerate() {
             if !shown {
@@ -1634,25 +1636,24 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, t.counter_bg);
         let m = &track.mixer;
-        let now = app.position();
         let panner = crate::mix_window::has_panner(app, track);
         let pan = if !panner {
             "-".into()
         } else {
-            (0..m.pan.len().min(2)).map(|i| crate::widgets::pan_text(openpt_mix::pan_at(track, i, now))).collect::<Vec<_>>().join(" ")
+            (0..m.pan.len().min(2)).map(|i| crate::widgets::pan_text(app.shown_pan(track, i))).collect::<Vec<_>>().join(" ")
         };
         let ink = t.counter_text;
         let stereo = panner && m.pan.len() >= 2;
         if stereo {
             let y = vr.min.y + 22.0;
             for (k, align, x) in [(0, Align2::LEFT_CENTER, vr.min.x + 7.0), (1, Align2::RIGHT_CENTER, vr.max.x - 6.5)] {
-                let v = crate::widgets::pan_text(openpt_mix::pan_at(track, k, now));
+                let v = crate::widgets::pan_text(app.shown_pan(track, k));
                 ui.painter().text(pos2(x, y), align, v, bold(10.0), ink);
             }
             ui.painter().vline(vr.center().x, vr.min.y + 17.0..=vr.max.y - 2.0, Stroke::new(1.0, Color32::from_gray(45)));
         }
         let rows: &[(f32, &str, String)] =
-            &[(7.5, "vol", crate::widgets::db_text(openpt_mix::volume_db_at(track, now))), (22.0, "pan", pan)][..if stereo { 1 } else { 2 }];
+            &[(7.5, "vol", crate::widgets::db_text(app.shown_volume(track))), (22.0, "pan", pan)][..if stereo { 1 } else { 2 }];
         for (y, label, value) in rows.iter().cloned() {
             let lr = ui.painter().text(pos2(vr.min.x + 7.0, vr.min.y + y), Align2::LEFT_CENTER, label, bold(10.0), ink);
             let room = vr.max.x - 6.5 - (lr.max.x + 6.0);
@@ -1661,7 +1662,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, value, bold(size), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
-        let (vol, pan) = (m.volume_db, m.pan.clone());
+        let vol = app.shown_volume(track);
+        let pan: Vec<f32> = (0..m.pan.len()).map(|i| app.shown_pan(track, i)).collect();
         let mid = vr.min.y + 14.5;
         let lines = [Rect::from_min_max(vr.min, pos2(vr.max.x, mid)), Rect::from_min_max(pos2(vr.min.x, mid), vr.max)];
         for (i, hr) in lines.into_iter().enumerate().take(if panner { 2 } else { 1 }) {
@@ -1721,8 +1723,9 @@ pub(crate) fn io_mini_fader(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     };
     let t = Tokens::current();
-    let pos0 =
-        if which == 0 { openpt_model::fader_db_to_pos(track.mixer.volume_db) } else { track.mixer.pan.first().map_or(0.5, |p| (p + 1.0) * 0.5) };
+    let vol = app.shown_volume(&track);
+    let shown_pans: Vec<f32> = (0..track.mixer.pan.len().min(2)).map(|i| app.shown_pan(&track, i)).collect();
+    let pos0 = if which == 0 { openpt_model::fader_db_to_pos(vol) } else { shown_pans.first().map_or(0.5, |p| (p + 1.0) * 0.5) };
     let at_key = key.with(("at", tid, which, press.x.to_bits(), press.y.to_bits()));
     let at = ctx.data(|d| d.get_temp::<Pos2>(at_key)).unwrap_or_else(|| {
         let at = if which == 0 {
@@ -1736,13 +1739,13 @@ pub(crate) fn io_mini_fader(app: &mut SoundApp, ctx: &egui::Context) {
     let area = egui::Area::new(key.with("area")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
         egui::Frame::new().fill(t.dialog_bg).stroke(Stroke::new(1.0, t.border)).corner_radius(2).inner_margin(6).show(ui, |ui| {
             ui.set_max_width(if which == 0 { 70.0 } else { MINI_FADER_TRAVEL + 10.0 + 8.0 + 62.0 });
-            let pans: Vec<f32> = if which == 1 { track.mixer.pan.iter().copied().take(2).collect() } else { vec![] };
+            let pans: Vec<f32> = if which == 1 { shown_pans.clone() } else { vec![] };
             let rows = if which == 0 { 1 } else { pans.len().max(1) };
             for k in 0..rows {
                 let layout = if which == 0 { egui::Layout::top_down(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
                 ui.with_layout(layout, |ui| {
                     let (pos, label) = if which == 0 {
-                        (openpt_model::fader_db_to_pos(track.mixer.volume_db), format!("{} dB", crate::widgets::db_text(track.mixer.volume_db)))
+                        (openpt_model::fader_db_to_pos(vol), format!("{} dB", crate::widgets::db_text(vol)))
                     } else {
                         let p = pans.get(k).copied().unwrap_or(0.0);
                         ((p + 1.0) * 0.5, crate::widgets::pan_text(p))

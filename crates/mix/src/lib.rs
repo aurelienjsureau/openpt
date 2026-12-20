@@ -1157,7 +1157,7 @@ impl MixEngine {
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
                         && ins.active
-                        && !ins.bypass
+                        && !hand_bypassed(t, i, ins)
                         && !slot.failed
                     {
                         apply_params(slot, ins, t, i, pos);
@@ -1716,7 +1716,7 @@ fn process_strip(
     let key_src = keys.unwrap_or(busses);
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
-        if !ins.active || ins.bypass || slot.failed {
+        if !ins.active || hand_bypassed(t, i, ins) || slot.failed {
             continue;
         }
         apply_params(slot, ins, t, i, pos);
@@ -1790,10 +1790,9 @@ fn process_strip(
     }
     strip.gr = gr;
     strip.latency = latency.min(MAX_LATENCY);
-    let auto_mute = t.mixer.automation_mode.reads() && t.lane(&AutoParam::Mute).is_some_and(|l| l.value_at(pos, 0.0) >= 0.5);
     let soloed_out = solo == Solo::InPlace && !t.mixer.solo_safe && kept.binary_search(&t.id).is_err();
     strip.listen = solo.listens() && soloed(s, t);
-    strip.muted = t.mixer.mute || auto_mute || soloed_out;
+    strip.muted = muted_at(t, pos) || soloed_out;
     if strip.tap || (strip.listen && solo == Solo::Pfl) || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         strip.pre.resize_with(strip.buf.len(), Vec::new);
         for (d, src) in strip.pre.iter_mut().zip(strip.buf.iter()) {
@@ -1816,7 +1815,7 @@ fn process_strip(
     for vca in vca_chain(s, t) {
         v0 += volume_db_at(vca, pos);
         v1 += volume_db_at(vca, last);
-        if vca.mixer.mute || (vca.mixer.automation_mode.reads() && vca.lane(&AutoParam::Mute).is_some_and(|l| l.value_at(pos, 0.0) >= 0.5)) {
+        if muted_at(vca, pos) {
             strip.muted = true;
         }
     }
@@ -2058,7 +2057,7 @@ fn plan_keys(t: &Track, strip: &mut Strip, pos: Samples, key_latency: &HashMap<B
     let mut keyed: Vec<(usize, usize, usize)> = Vec::new();
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
-        if !ins.active || ins.bypass || slot.failed {
+        if !ins.active || hand_bypassed(t, i, ins) || slot.failed {
             continue;
         }
         apply_params(slot, ins, t, i, pos);
@@ -2770,7 +2769,7 @@ fn note_insert_latency(t: &Track, strip: &mut Strip, pos: Samples) {
     let mut latency = 0usize;
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
-        if !ins.active || ins.bypass || slot.failed {
+        if !ins.active || hand_bypassed(t, i, ins) || slot.failed {
             continue;
         }
         apply_params(slot, ins, t, i, pos);
@@ -2829,7 +2828,23 @@ fn elapsed_us(t0: std::time::Instant) -> u32 {
     u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX)
 }
 
-fn auto_bypassed(t: &Track, i: usize, pos: Samples) -> bool {
+fn bypass_lane_reads(t: &Track, i: usize) -> bool {
+    let Ok(slot_u8) = u8::try_from(i) else { return false };
+    t.mixer.automation_mode.reads()
+        && t.automation.iter().any(|l| {
+            matches!(&l.param, AutoParam::Plugin { slot, param } if *slot == slot_u8 && param == openpt_model::BYPASS_PARAM) && !l.points.is_empty()
+        })
+}
+
+fn hand_bypassed(t: &Track, i: usize, ins: &openpt_model::Insert) -> bool {
+    ins.bypass && !bypass_lane_reads(t, i)
+}
+
+pub fn insert_bypassed(t: &Track, i: usize, pos: Samples) -> bool {
+    t.mixer.inserts.get(i).and_then(Option::as_ref).is_some_and(|ins| hand_bypassed(t, i, ins)) || auto_bypassed(t, i, pos)
+}
+
+pub fn auto_bypassed(t: &Track, i: usize, pos: Samples) -> bool {
     let Ok(slot_u8) = u8::try_from(i) else { return false };
     t.mixer.automation_mode.reads()
         && t.automation.iter().any(|l| {
@@ -2894,6 +2909,10 @@ fn transport_at(s: &Session, pos: Samples, playing: bool, recording: bool) -> Tr
     }
 }
 
+pub fn muted_at(t: &Track, pos: Samples) -> bool {
+    t.mixer.mute || (t.mixer.automation_mode.reads() && t.lane(&AutoParam::Mute).is_some_and(|l| l.value_at(pos, 0.0) >= 0.5))
+}
+
 pub fn volume_db_at(t: &Track, pos: Samples) -> f32 {
     if t.mixer.automation_mode.reads()
         && t.mixer.automation_mode != openpt_model::AutomationMode::Write
@@ -2947,7 +2966,7 @@ fn pan_segment(t: &Track, pos: Samples, start: usize, frames: usize) -> (Samples
     (at, start.saturating_add(left).min(frames))
 }
 
-fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
+pub fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0)))
         && !l.points.is_empty()
@@ -2957,7 +2976,7 @@ fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
     base
 }
 
-fn send_pan(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
+pub fn send_pan(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::SendPan(u8::try_from(i).unwrap_or(0)))
         && !l.points.is_empty()
@@ -2967,7 +2986,7 @@ fn send_pan(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
     base
 }
 
-fn send_muted(t: &Track, i: usize, base: bool, pos: Samples) -> bool {
+pub fn send_muted(t: &Track, i: usize, base: bool, pos: Samples) -> bool {
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::SendMute(u8::try_from(i).unwrap_or(0)))
         && !l.points.is_empty()

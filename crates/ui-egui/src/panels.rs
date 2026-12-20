@@ -631,9 +631,9 @@ fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 if !instrument {
                     ui.label(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
-                    let label = if ins.bypass { "BYPASSED" } else { "Bypass" };
+                    let label = if app.shown_bypass(tid, slot) { "BYPASSED" } else { "Bypass" };
                     if ui.button(label).clicked() {
-                        let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
+                        app.toggle_bypass(tid, slot);
                     }
                     ui.menu_button(t!("Presets ▾"), |ui| preset_menu(app, ui, tid, slot, info, &ins));
                     if ui.button(t!("Auto")).on_hover_text(t!("Plug-in Automation: choose what can be automated")).clicked() {

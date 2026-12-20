@@ -43,13 +43,14 @@ pub fn header(
             });
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
+            let bypassed = app.shown_bypass(tid, slot);
             let bypass = ui.add(
-                egui::Button::new(egui::RichText::new("⏻").font(bold(13.0)).color(if ins.bypass { Color32::WHITE } else { t.text_dim }))
-                    .fill(if ins.bypass { Color32::from_rgb(40, 110, 200) } else { t.slot_face[0] })
+                egui::Button::new(egui::RichText::new("⏻").font(bold(13.0)).color(if bypassed { Color32::WHITE } else { t.text_dim }))
+                    .fill(if bypassed { Color32::from_rgb(40, 110, 200) } else { t.slot_face[0] })
                     .min_size(vec2(26.0, 20.0)),
             );
             if bypass.on_hover_text(t!("Bypass")).clicked() {
-                let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
+                app.toggle_bypass(tid, slot);
             }
             if ui.add(egui::Button::new(t!("Auto")).small()).on_hover_text(t!("Plug-in Automation: choose what can be automated")).clicked() {
                 open_automation_dialog(ui.ctx(), tid, slot);

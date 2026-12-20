@@ -54,13 +54,16 @@ fn apply(app: &mut SoundApp, target: &LearnTarget, v: f32, rising: bool) {
     let r = match target {
         LearnTarget::Volume { track } => {
             let db = openpt_model::fader_pos_to_db(v).clamp(-144.0, 12.0);
+            app.touch_lane(*track, "volume".into(), db);
             app.engine.execute_merged("mix.volume", &json!({"track": track.0, "db": db}), &merge(track, "vol")).map(|_| ()).map_err(|e| e.to_string())
         }
-        LearnTarget::Pan { track, index } => app
-            .engine
-            .execute_merged("mix.pan", &json!({"tracks": [track.0], "pan": v * 2.0 - 1.0, "index": index}), &merge(track, "pan"))
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
+        LearnTarget::Pan { track, index } => {
+            app.touch_lane(*track, if *index == 0 { "pan" } else { "pan2" }.into(), v * 2.0 - 1.0);
+            app.engine
+                .execute_merged("mix.pan", &json!({"tracks": [track.0], "pan": v * 2.0 - 1.0, "index": index}), &merge(track, "pan"))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
         LearnTarget::SendLevel { track, slot } => {
             let db = openpt_model::fader_pos_to_db(v).clamp(-144.0, 12.0);
             app.engine
@@ -94,7 +97,11 @@ fn apply(app: &mut SoundApp, target: &LearnTarget, v: f32, rising: bool) {
                 None => Ok(()),
             }
         }
-        LearnTarget::Mute { track } if rising => app.run("mix.mute", json!({"track": track.0})).map(|_| ()),
+        LearnTarget::Mute { track } if rising => {
+            let on = !app.engine.session().track(*track).is_some_and(|tr| openpt_mix::muted_at(tr, app.position()));
+            app.touch_lane(*track, "mute".into(), f32::from(u8::from(on)));
+            app.run("mix.mute", json!({"track": track.0, "value": on})).map(|_| ())
+        }
         LearnTarget::Solo { track } if rising => app.run("mix.solo", json!({"track": track.0})).map(|_| ()),
         LearnTarget::RecordArm { track } if rising => app.run("mix.record_arm", json!({"track": track.0})).map(|_| ()),
         LearnTarget::Transport { action } if rising => app.run(action, json!({})).map(|_| ()),

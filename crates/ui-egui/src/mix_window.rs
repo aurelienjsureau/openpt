@@ -556,7 +556,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         out_fmt.channels() > 2 && !out_fmt.is_ambisonic() && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) && track.channels() <= 2;
     if surround_out {
         let size = (inner_w - 4.0).min(96.0);
-        let sp = track.mixer.surround.unwrap_or_else(|| {
+        let sp = openpt_mix::surround_at(track, app.position()).unwrap_or_else(|| {
             SurroundPan::from_stereo(if track.mixer.pan.len() == 1 { track.mixer.pan.first().copied().unwrap_or(0.0) } else { 0.0 })
         });
         let rows = if out_fmt.has_height() { 2.0 } else { 1.0 };
@@ -571,7 +571,18 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
                 PannerEdit::Divergence(d) => json!({"track": id.0, "divergence": d}),
                 PannerEdit::Height(h) => json!({"track": id.0, "z": h}),
             };
-            let _ = app.engine.execute_merged("mix.surround_pan", &params, &format!("span:{}", id.0));
+            if app.engine.execute_merged("mix.surround_pan", &params, &format!("span:{}", id.0)).is_ok()
+                && let Some(sp) = app.engine.session().track(id).and_then(|t| t.mixer.surround)
+            {
+                let lanes: &[(&str, f32)] = match edit {
+                    PannerEdit::Position(..) => &[("surround_x", sp.x), ("surround_y", sp.y)],
+                    PannerEdit::Divergence(_) => &[("surround_size", sp.divergence)],
+                    PannerEdit::Height(_) => &[("surround_z", sp.z)],
+                };
+                for (lane, v) in lanes {
+                    app.touch_lane(id, (*lane).to_string(), *v);
+                }
+            }
         }
         y += size + rows * 11.0 + 6.0;
     } else if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca && !has_panner(app, track) {
@@ -583,7 +594,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
             let cx = if n == 2 { x0 + inner_w * (0.25 + 0.5 * i as f32) } else { x0 + inner_w * 0.5 };
             let kr = Rect::from_center_size(pos2(cx, y + 17.0), vec2(ks, ks));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
-            let mut v = openpt_mix::pan_at(track, i, app.position());
+            let mut v = app.shown_pan(track, i);
             let before = v;
             let resp = pan_knob(&mut c, ks, &mut v, "Pan (drag; double-click centres)");
             if (v - before).abs() > f32::EPSILON {
@@ -627,7 +638,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         safe_mark(&row, sr.rect, track.mixer.solo_safe);
         solo_button(app, &row, &sr, id);
         crate::midi_learn::on_right_click(app, &row, sr.rect, openpt_model::LearnTarget::Solo { track: id });
-        let mr = strip_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, "Mute · Alt-click: all tracks");
+        let mr = strip_toggle(&mut row, vec2(bw, 18.0), "M", openpt_mix::muted_at(track, app.position()), t.mute, "Mute · Alt-click: all tracks");
         if crate::widgets::pressed(&row, &mr) {
             track_button(app, &row, "mix.mute", id);
         }
@@ -660,9 +671,8 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     let thin_w = thin_bars * 6.0;
     let fader_w = if wide_meter { inner_w * 0.45 } else { inner_w - thin_w - if narrow { 4.0 } else { 20.0 } };
     let fr = Rect::from_min_size(pos2(x0, y), vec2(fader_w, fh));
-    let shown_db = openpt_mix::volume_db_at(track, app.position());
+    let shown_db = app.shown_volume(track);
     if let Some(db) = crate::widgets::fader_with(ui, fr, shown_db, ui.id().with(("fader", id.0)), !narrow) {
-        app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
         ui_volume(app, ui, id, db);
     }
     crate::midi_learn::on_right_click(app, ui, fr, openpt_model::LearnTarget::Volume { track: id });
@@ -902,8 +912,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
     match &ins {
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
-        Some(i) => {
-            let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
+        Some(_) => {
+            let faces = if app.shown_bypass(id, slot) { t.slot_bypassed } else { t.slot_face };
             let color = if info.is_some() { t.text } else { t.text_dim };
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
         }
@@ -920,7 +930,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     if resp.clicked() && ins.is_some() {
         let m = click_mods(ui);
         if m.command || m.ctrl {
-            let _ = app.run("mix.insert_bypass", json!({"track": id.0, "slot": slot}));
+            app.toggle_bypass(id, slot);
         } else {
             open_plugin(app, id, slot);
         }
@@ -938,8 +948,13 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
 
 fn insert_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize) {
     let Some(ins) = app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot).cloned().flatten()) else { return };
-    if ui.selectable_label(ins.bypass, t!("Bypass")).clicked() {
-        run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
+    if ui.selectable_label(app.shown_bypass(id, slot), t!("Bypass")).clicked() {
+        if scoped_tracks(app, ui, id).len() > 1 {
+            run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
+        } else {
+            app.toggle_bypass(id, slot);
+            ui.close();
+        }
     }
     if (ins.no_ara || openpt_mix::speaks_ara(&ins.plugin)) && ui.selectable_label(!ins.no_ara, t!("Use ARA")).clicked() {
         run_pick(app, ui, "mix.insert_ara", json!({"track": id.0, "slot": slot}));
@@ -1196,12 +1211,13 @@ pub(crate) fn solo_button(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, id
 
 pub(crate) fn track_button(app: &mut SoundApp, ui: &Ui, cmd: &str, id: TrackId) {
     let m = click_mods(ui);
-    let Some(mx) = app.engine.session().track(id).map(|t| t.mixer.clone()) else { return };
+    let pos = app.position();
+    let Some((mx, muted)) = app.engine.session().track(id).map(|t| (t.mixer.clone(), openpt_mix::muted_at(t, pos))) else { return };
     let (cmd, on) = match cmd {
         "mix.solo" if m.command => ("mix.solo_safe", mx.solo_safe),
         "mix.record_arm" if m.command => ("mix.record_safe", mx.record_safe),
         "mix.solo" => (cmd, mx.solo),
-        "mix.mute" => (cmd, mx.mute),
+        "mix.mute" => (cmd, muted),
         "mix.record_arm" => (cmd, mx.record_arm),
         "mix.input_monitor" => (cmd, mx.input_monitor),
         _ => (cmd, false),
@@ -1209,6 +1225,9 @@ pub(crate) fn track_button(app: &mut SoundApp, ui: &Ui, cmd: &str, id: TrackId) 
     let tracks = scoped_tracks(app, ui, id);
     let r = if tracks.len() > 1 {
         app.run(cmd, json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>(), "value": !on, "isolate": group_override(ui)}))
+    } else if cmd == "mix.mute" {
+        app.touch_lane(id, "mute".into(), f32::from(u8::from(!on)));
+        app.run(cmd, json!({"track": id.0, "value": !on, "isolate": group_override(ui)}))
     } else {
         app.run(cmd, json!({"track": id.0, "isolate": group_override(ui)}))
     };
@@ -1227,6 +1246,8 @@ fn selection_drive(app: &SoundApp, ui: &Ui, id: TrackId) -> Option<Vec<u64>> {
 }
 
 pub(crate) fn ui_volume(app: &mut SoundApp, ui: &Ui, id: TrackId, db: f32) {
+    let start_db = app.engine.session().track(id).map_or(db, |t| t.mixer.volume_db);
+    app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
     let isolate = group_override(ui);
     let p = match selection_drive(app, ui, id) {
         Some(tracks) if ui.input(|i| i.pointer.is_decidedly_dragging()) => {
@@ -1237,6 +1258,7 @@ pub(crate) fn ui_volume(app: &mut SoundApp, ui: &Ui, id: TrackId, db: f32) {
         None => json!({"track": id.0, "db": db, "isolate": isolate}),
     };
     let _ = app.engine.execute_merged("mix.volume", &p, &format!("fader:{}", id.0));
+    app.touch_lane(id, "volume".into(), db);
 }
 
 pub(crate) fn ui_pan(app: &mut SoundApp, ui: &Ui, id: TrackId, index: usize, v: f32) {
@@ -1249,6 +1271,7 @@ pub(crate) fn ui_pan(app: &mut SoundApp, ui: &Ui, id: TrackId, index: usize, v: 
         None => json!({"track": id.0, "pan": v, "index": index}),
     };
     let _ = app.engine.execute_merged("mix.pan", &p, &format!("pan:{}:{index}", id.0));
+    app.touch_lane(id, if index == 0 { "pan" } else { "pan2" }.into(), v);
 }
 
 pub(crate) fn group_override(ui: &Ui) -> bool {
@@ -1615,7 +1638,7 @@ pub fn plugin_info(id: &str) -> Option<&'static openpt_dsp::PluginInfo> {
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
-    let snd = track.mixer.sends.get(slot).cloned().flatten();
+    let snd = track.mixer.sends.get(slot).and_then(Option::as_ref).map(|s| app.shown_send(track, slot, s));
     let compact = r.width() < COMPACT_SLOT;
     let level_r = if compact { r } else { Rect::from_min_max(pos2((r.min.x + 13.0).min(r.max.x), r.min.y), r.max) };
     let route_r = Rect::from_min_max(r.min, pos2((r.min.x + 13.0).min(r.max.x), r.max.y));
@@ -1661,6 +1684,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             } else if level_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
                     let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
+                    app.touch_lane(id, send_lane(slot, "level"), 0.0);
                 } else {
                     app.ui.send_window = (!shown).then_some((id, slot));
                 }
@@ -1731,9 +1755,15 @@ pub(crate) fn clear_clips_on_click(app: &mut SoundApp, ui: &Ui, r: Rect, key: (&
     }
 }
 
+fn send_lane(slot: usize, what: &str) -> String {
+    format!("send_{}_{what}", char::from(b'a' + slot as u8))
+}
+
 fn toggle_send_mute(app: &mut SoundApp, id: TrackId, slot: usize) {
-    let mute = app.engine.session().track(id).and_then(|t| t.mixer.sends.get(slot).cloned().flatten()).is_some_and(|s| s.mute);
-    let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": !mute}));
+    let shown = app.engine.session().track(id).and_then(|t| Some(app.shown_send(t, slot, t.mixer.sends.get(slot)?.as_ref()?)));
+    let mute = !shown.is_some_and(|s| s.mute);
+    let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": mute}));
+    app.touch_lane(id, send_lane(slot, "mute"), f32::from(u8::from(mute)));
 }
 
 pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {
@@ -1749,7 +1779,9 @@ pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     let Some((id, slot)) = app.ui.send_window else { return };
-    let Some((name, send)) = app.engine.session().track(id).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?))) else {
+    let Some((name, send)) =
+        app.engine.session().track(id).and_then(|t| Some((t.name.clone(), app.shown_send(t, slot, t.mixer.sends.get(slot)?.as_ref()?))))
+    else {
         app.ui.send_window = None;
         return;
     };
@@ -1788,6 +1820,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                     if text_toggle(ui, vec2(22.0, 18.0), "M", send.mute, t.mute, "Mute send").clicked() {
                         let _ = run_scoped(app, ui, "mix.send_level", json!({"track": id.0, "slot": slot, "mute": !send.mute}));
+                        app.touch_lane(id, send_lane(slot, "mute"), f32::from(u8::from(!send.mute)));
                     }
                     if text_toggle(ui, vec2(36.0, 18.0), t!("FMP"), send.follow_main_pan, t.accent, "Follow Main Pan").clicked() {
                         let _ = run_scoped(app, ui, "mix.send_level", json!({"track": id.0, "slot": slot, "follow_main_pan": !send.follow_main_pan}));
@@ -1811,6 +1844,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         &json!({"track": id.0, "slot": slot, "db": db}),
                         &format!("send:{}:{slot}", id.0),
                     );
+                    app.touch_lane(id, send_lane(slot, "level"), db);
                 }
                 ui.interact(fr, ui.id().with("send_fader"), Sense::click_and_drag()).context_menu(|ui| send_options_menu(app, ui, id, slot, &send));
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), Sense::hover());
@@ -1819,6 +1853,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 let (_, typed) = editable_readout(ui, rr, ui.id().with("send_level_value"), &shown, &format!("{:.1}", send.level_db), parse_db, 0.0);
                 if let Some(db) = typed {
                     let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db}));
+                    app.touch_lane(id, send_lane(slot, "level"), db);
                 }
             });
         });

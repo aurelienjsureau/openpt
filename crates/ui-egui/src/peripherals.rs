@@ -173,11 +173,16 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
                     if let Some(t) = track_at(n) {
                         let db = openpt_model::fader_pos_to_db(pos).clamp(-144.0, 12.0);
                         let _ = app.engine.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), &format!("surface_fader:{}", t.0));
+                        app.touch_lane(t, "volume".into(), db);
                     }
                 }
                 SurfaceEvent::Touch(n, down) => {
                     if let Some(x) = live.touched.get_mut(usize::from(n)) {
                         *x = down;
+                    }
+                    if let Some(t) = track_at(n).filter(|_| down) {
+                        let db = app.engine.session().track(t).map_or(0.0, |tr| tr.mixer.volume_db);
+                        app.touch_lane(t, "volume".into(), db);
                     }
                     if !down {
                         if let Some(at) = live.moved_at.get_mut(usize::from(n)) {
@@ -191,10 +196,15 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
                     let Some(t) = track_at(n) else { continue };
                     let _ = match b {
                         StripButton::Select => app.run("edit.select", json!({"tracks": [t.0]})),
-                        StripButton::Mute => app.run("mix.mute", json!({"tracks": [t.0]})),
+                        StripButton::Mute => {
+                            let on = !app.engine.session().track(t).is_some_and(|tr| openpt_mix::muted_at(tr, app.position()));
+                            app.touch_lane(t, "mute".into(), f32::from(u8::from(on)));
+                            app.run("mix.mute", json!({"tracks": [t.0], "value": on}))
+                        }
                         StripButton::Solo => app.run("mix.solo", json!({"tracks": [t.0]})),
                         StripButton::RecReady => app.run("mix.record_arm", json!({"tracks": [t.0]})),
                         StripButton::VSelect if protocol != openpt_playback::surface::Protocol::Hui => {
+                            app.touch_lane(t, "pan".into(), 0.0);
                             app.run("mix.pan", json!({"tracks": [t.0], "pan": 0.0, "index": 0}))
                         }
                         _ => Ok(json!({})),
@@ -202,9 +212,10 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 SurfaceEvent::Pot(n, steps) => {
                     if let Some(t) = track_at(n)
-                        && let Some(p) = app.engine.session().track(t).and_then(|tr| tr.mixer.pan.first().copied())
+                        && let Some(p) = app.engine.session().track(t).filter(|tr| !tr.mixer.pan.is_empty()).map(|tr| app.shown_pan(tr, 0))
                     {
                         let pan = (p + f32::from(steps) * 0.02).clamp(-1.0, 1.0);
+                        app.touch_lane(t, "pan".into(), pan);
                         let _ =
                             app.engine.execute_merged("mix.pan", &json!({"tracks": [t.0], "pan": pan, "index": 0}), &format!("surface_pan:{}", t.0));
                     }
@@ -236,6 +247,13 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
                 SurfaceEvent::Alive => {}
             }
         }
+        for n in 0..live.touched.len() {
+            if live.touched[n]
+                && let Some(t) = tracks.get(app.surfaces.bank + offset + n).copied()
+            {
+                app.hold_lane(t, "volume");
+            }
+        }
         for n in 0..8 {
             let t = live.moved_at[n];
             if t > f64::MIN && !live.touched[n] && now - t >= FADER_GRACE {
@@ -263,6 +281,7 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
         let meters = (protocol != openpt_playback::surface::Protocol::Hui && now - live.last_meter >= 0.1)
             .then(|| app.player.as_ref().filter(|_| app.meters_live()).map(|p| p.meters()))
             .flatten();
+        let at = app.position();
         let s = app.engine.session();
         let sel = s.edit.selected_tracks.clone();
         let mut out: Vec<Vec<u8>> = Vec::new();
@@ -278,16 +297,16 @@ pub fn run(app: &mut SoundApp, ctx: &egui::Context) {
             };
             let name = tr.map_or(String::new(), |t| t.name.clone());
             set("name", name.clone(), protocol.strip_name(n, &name));
-            let volume = tr.map_or(String::new(), |t| db_text(t.mixer.volume_db));
+            let volume = tr.map_or(String::new(), |t| db_text(openpt_mix::volume_db_at(t, at)));
             set("value", volume.clone(), protocol.strip_value(n, &volume));
-            let pan = tr.and_then(|t| t.mixer.pan.first().copied());
+            let pan = tr.filter(|t| !t.mixer.pan.is_empty()).map(|t| openpt_mix::pan_at(t, 0, at));
             set("pan", pan.map_or(String::new(), |p| format!("{p:.2}")), pan.map(|p| protocol.pan(n, p)).unwrap_or_default());
             if !hold {
-                let pos = tr.map_or(0.0, |t| openpt_model::fader_db_to_pos(t.mixer.volume_db));
+                let pos = tr.map_or(0.0, |t| openpt_model::fader_db_to_pos(openpt_mix::volume_db_at(t, at)));
                 set("fader", format!("{pos:.4}"), protocol.fader(n, pos));
             }
             for (key, b, on) in [
-                ("mute", StripButton::Mute, tr.is_some_and(|t| t.mixer.mute)),
+                ("mute", StripButton::Mute, tr.is_some_and(|t| openpt_mix::muted_at(t, at))),
                 ("solo", StripButton::Solo, tr.is_some_and(|t| t.mixer.solo)),
                 ("rec", StripButton::RecReady, tr.is_some_and(|t| t.mixer.record_arm)),
                 ("select", StripButton::Select, tr.is_some_and(|t| sel.contains(&t.id))),

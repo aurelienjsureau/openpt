@@ -474,6 +474,7 @@ pub struct SoundApp {
     editor_driven: std::collections::HashMap<(TrackId, usize, String), f32>,
     send_seen: std::collections::HashMap<(TrackId, usize), (f32, f32, bool)>,
     bypass_seen: std::collections::HashMap<(TrackId, usize), bool>,
+    send_touch: std::collections::HashMap<(TrackId, String), std::time::Instant>,
     pub(crate) ruler_focus: Option<&'static str>,
     late_log_at: Option<std::time::Instant>,
     last_write_at: Samples,
@@ -591,6 +592,7 @@ impl SoundApp {
             editor_driven: std::collections::HashMap::new(),
             send_seen: std::collections::HashMap::new(),
             bypass_seen: std::collections::HashMap::new(),
+            send_touch: std::collections::HashMap::new(),
             ruler_focus: None,
             late_log_at: None,
             last_write_at: i64::MIN,
@@ -1053,6 +1055,95 @@ impl SoundApp {
         self.editor_driven = driven;
     }
 
+    pub(crate) fn touch_lane(&mut self, t: TrackId, lane: String, value: f32) {
+        use openpt_model::AutomationMode as M;
+        let now = std::time::Instant::now();
+        let writing =
+            self.engine.session().track(t).is_some_and(|tr| matches!(tr.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
+        if writing && self.is_playing() && lane != "volume" {
+            self.param_touch.insert((t, lane.clone()), (value, now));
+        }
+        self.send_touch.insert((t, lane), now);
+    }
+
+    pub(crate) fn shown_send(&self, track: &openpt_model::Track, slot: usize, send: &openpt_model::SendSlot) -> openpt_model::SendSlot {
+        let mut shown = send.clone();
+        if slot >= 26 {
+            return shown;
+        }
+        let pos = self.position();
+        let which = char::from(b'a' + slot as u8);
+        let free = |what: &str| {
+            self.send_touch.get(&(track.id, format!("send_{which}_{what}"))).is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(500))
+        };
+        if free("level") {
+            shown.level_db = openpt_mix::send_level(track, slot, send.level_db, pos);
+        }
+        if free("pan") {
+            shown.pan = openpt_mix::send_pan(track, slot, send.pan, pos);
+        }
+        if free("mute") {
+            shown.mute = openpt_mix::send_muted(track, slot, send.mute, pos);
+        }
+        shown
+    }
+
+    pub(crate) fn shown_bypass(&self, t: TrackId, slot: usize) -> bool {
+        self.engine.session().track(t).is_some_and(|tr| openpt_mix::insert_bypassed(tr, slot, self.position()))
+    }
+
+    fn by_hand(&self, t: TrackId, lane: &str, within_ms: u64) -> bool {
+        self.send_touch.get(&(t, lane.to_string())).is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(within_ms))
+    }
+
+    pub(crate) fn shown_volume(&self, track: &openpt_model::Track) -> f32 {
+        if self.by_hand(track.id, "volume", 500) { track.mixer.volume_db } else { openpt_mix::volume_db_at(track, self.position()) }
+    }
+
+    pub(crate) fn shown_pan(&self, track: &openpt_model::Track, i: usize) -> f32 {
+        let lane = if i == 0 { "pan" } else { "pan2" };
+        if self.by_hand(track.id, lane, 500) {
+            track.mixer.pan.get(i).copied().unwrap_or(if i == 0 { 0.0 } else { 1.0 })
+        } else {
+            openpt_mix::pan_at(track, i, self.position())
+        }
+    }
+
+    pub(crate) fn hold_lane(&mut self, t: TrackId, lane: &str) {
+        let now = std::time::Instant::now();
+        let key = (t, lane.to_string());
+        if let Some(at) = self.send_touch.get_mut(&key) {
+            *at = now;
+        }
+        if let Some(touch) = self.param_touch.get_mut(&key) {
+            touch.1 = now;
+        }
+    }
+
+    pub(crate) fn toggle_bypass(&mut self, t: TrackId, slot: usize) {
+        let on = !self.shown_bypass(t, slot);
+        if let Err(e) = self.run("mix.insert_bypass", json!({"track": t.0, "slot": slot, "value": on})) {
+            self.ui.status = e;
+            return;
+        }
+        if slot < 26 && self.automation_enabled(t, slot, openpt_model::BYPASS_PARAM) {
+            let lane = format!("plugin:{}:{}", char::from(b'a' + slot as u8), openpt_model::BYPASS_PARAM);
+            self.touch_lane(t, lane, f32::from(u8::from(on)));
+        }
+    }
+
+    fn hold_touched_sends(&mut self) {
+        let now = std::time::Instant::now();
+        for (key, at) in &mut self.send_touch {
+            if at.elapsed() < std::time::Duration::from_millis(300) {
+                *at = now;
+                if let Some(touch) = self.param_touch.get_mut(key) {
+                    touch.1 = now;
+                }
+            }
+        }
+    }
+
     fn touch_moved_sends(&mut self, may_write: bool) {
         use openpt_model::AutomationMode as M;
         let now = std::time::Instant::now();
@@ -1065,10 +1156,20 @@ impl SoundApp {
                 let cur = (snd.level_db, snd.pan, snd.mute);
                 seen.insert((t.id, i), cur);
                 let Some(&(level, pan, mute)) = self.send_seen.get(&(t.id, i)) else { continue };
-                if !(may_write && writing) || i >= 26 {
+                if i >= 26 {
                     continue;
                 }
                 let which = char::from(b'a' + i as u8);
+                for (what, moved) in
+                    [("level", level.to_bits() != cur.0.to_bits()), ("pan", pan.to_bits() != cur.1.to_bits()), ("mute", mute != cur.2)]
+                {
+                    if moved {
+                        self.send_touch.insert((t.id, format!("send_{which}_{what}")), now);
+                    }
+                }
+                if !(may_write && writing) {
+                    continue;
+                }
                 if level.to_bits() != cur.0.to_bits() {
                     self.param_touch.insert((t.id, format!("send_{which}_level")), (cur.0, now));
                 }
@@ -1189,7 +1290,7 @@ impl SoundApp {
                 slot: char::from(b'a'.saturating_add(slot as u8)).to_string(),
                 preset: ins.preset.clone(),
                 presets: presets.clone(),
-                bypass: ins.bypass,
+                bypass: self.shown_bypass(tid, slot),
                 takes_key: true,
                 busses: busses.iter().map(|(_, n)| n.clone()).collect(),
                 key: ins.key.and_then(|k| busses.iter().position(|(id, _)| *id == k.0)),
@@ -1219,7 +1320,7 @@ impl SoundApp {
             use openpt_dsp::HeaderAction as A;
             match a {
                 A::Bypass => {
-                    let _ = self.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
+                    self.toggle_bypass(tid, slot);
                 }
                 A::Ara => {
                     if self.run("mix.insert_ara", json!({"track": tid.0, "slot": slot})).is_ok() {
@@ -1697,6 +1798,10 @@ impl SoundApp {
             self.param_touch.clear();
         }
         self.touch_moved_sends(may_write);
+        if ctx.input(|i| i.pointer.any_down()) {
+            self.hold_touched_sends();
+        }
+        self.send_touch.retain(|_, at| at.elapsed().as_secs() < 2);
         if !playing && self.touched.is_empty() {
             self.last_write_at = i64::MIN;
             return;
@@ -1719,7 +1824,7 @@ impl SoundApp {
             .iter()
             .filter_map(|t| {
                 let m = t.mixer.automation_mode;
-                let touched_now = dragging && fader_track == Some(t.id);
+                let touched_now = (dragging && fader_track == Some(t.id)) || self.by_hand(t.id, "volume", 300);
                 let write = match m {
                     M::Write => true,
                     M::Touch => touched_now,
@@ -2441,6 +2546,82 @@ mod tests {
         app.editor_touch.clear();
         app.engine.session_mut().track_mut(kick).unwrap().mixer.automation_mode = AutomationMode::Off;
         assert!(app.automated_values(kick, 0).is_empty());
+    }
+
+    #[test]
+    fn sends_and_bypass_show_their_automation() {
+        use openpt_model::{AutoParam, AutomationMode, BYPASS_PARAM};
+        let mut app = SoundApp::new(openpt_engine::demo::demo_engine(), None, Services::default());
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        app.run("mix.send", json!({"track": "Kick", "slot": 1, "bus": "Verb", "level_db": -10.0})).unwrap();
+        app.run("mix.insert_bypass", json!({"track": "Kick", "slot": 0, "value": false})).unwrap();
+        let bypass = AutoParam::Plugin { slot: 0, param: BYPASS_PARAM.into() };
+        let tr = app.engine.session_mut().track_mut(kick).unwrap();
+        tr.mixer.automation_mode = AutomationMode::Latch;
+        for (param, from, to) in
+            [(&AutoParam::SendLevel(1), -30.0, 0.0), (&AutoParam::SendMute(1), 0.0, 1.0), (&bypass, 0.0, 1.0), (&AutoParam::Mute, 0.0, 1.0)]
+        {
+            tr.lane_mut(param).set_point(0, from);
+            tr.lane_mut(param).set_point(1000, to);
+        }
+        let shown = |app: &SoundApp| {
+            let tr = app.engine.session().track(kick).unwrap();
+            app.shown_send(tr, 1, tr.mixer.sends[1].as_ref().unwrap())
+        };
+        app.engine.transport.playing = true;
+        app.engine.transport.position = 0;
+        assert_eq!((shown(&app).level_db, shown(&app).mute, app.shown_bypass(kick, 0)), (-30.0, false, false));
+        app.engine.transport.position = 2000;
+        assert_eq!((shown(&app).level_db, shown(&app).mute, app.shown_bypass(kick, 0)), (0.0, true, true));
+        assert!(openpt_mix::muted_at(app.engine.session().track(kick).unwrap(), app.position()));
+
+        let ctx = egui::Context::default();
+        app.write_automation(&ctx);
+        app.run("mix.send_level", json!({"track": "Kick", "slot": 1, "db": -5.0})).unwrap();
+        app.toggle_bypass(kick, 0);
+        app.engine.transport.position = 4000;
+        app.write_automation(&ctx);
+        assert_eq!(shown(&app).level_db, -5.0, "a send being moved shows the hand");
+        app.send_touch.clear();
+        assert_eq!(shown(&app).level_db, -5.0, "and Latch wrote it");
+        assert!(!app.shown_bypass(kick, 0), "a click on an automated bypass turns it off and writes it");
+
+        app.engine.session_mut().track_mut(kick).unwrap().mixer.automation_mode = AutomationMode::Off;
+        app.engine.transport.position = 2000;
+        assert!(!app.shown_bypass(kick, 0) && !shown(&app).mute);
+    }
+
+    #[test]
+    fn a_bypass_lane_wins_over_the_button_and_pan_mute_and_volume_are_written() {
+        use openpt_model::{AutoParam, AutomationMode, BYPASS_PARAM};
+        let mut app = SoundApp::new(openpt_engine::demo::demo_engine(), None, Services::default());
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        app.run("mix.insert_bypass", json!({"track": "Kick", "slot": 0, "value": true})).unwrap();
+        let tr = app.engine.session_mut().track_mut(kick).unwrap();
+        tr.mixer.automation_mode = AutomationMode::Read;
+        tr.lane_mut(&AutoParam::Plugin { slot: 0, param: BYPASS_PARAM.into() }).set_point(0, 0.0);
+        tr.lane_mut(&AutoParam::Pan(0)).set_point(0, -1.0);
+        assert!(!app.shown_bypass(kick, 0), "the lane says active, so the plug-in plays");
+        app.engine.session_mut().track_mut(kick).unwrap().mixer.automation_mode = AutomationMode::Off;
+        assert!(app.shown_bypass(kick, 0), "lanes off: the button again");
+
+        app.engine.session_mut().track_mut(kick).unwrap().mixer.automation_mode = AutomationMode::Latch;
+        app.engine.transport.playing = true;
+        app.engine.transport.position = 0;
+        let ctx = egui::Context::default();
+        app.write_automation(&ctx);
+        app.run("mix.pan", json!({"track": kick.0, "pan": 0.5})).unwrap();
+        app.touch_lane(kick, "pan".into(), 0.5);
+        app.touch_lane(kick, "mute".into(), 1.0);
+        app.run("mix.volume", json!({"track": kick.0, "db": -7.0})).unwrap();
+        app.touch_lane(kick, "volume".into(), -7.0);
+        app.engine.transport.position = 4000;
+        app.write_automation(&ctx);
+        app.send_touch.clear();
+        let tr = app.engine.session().track(kick).unwrap();
+        assert_eq!(app.shown_pan(tr, 0), 0.5);
+        assert_eq!(tr.lane(&AutoParam::Mute).unwrap().value_at(4000, 0.0), 1.0);
+        assert_eq!(tr.lane(&AutoParam::Volume).unwrap().value_at(4000, 0.0), -7.0);
     }
 
     #[test]
