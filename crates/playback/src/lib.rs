@@ -2157,6 +2157,71 @@ mod tests {
     }
 
     #[test]
+    fn a_send_on_the_master_prints_what_the_bounce_hears() {
+        use openpt_model::{ChannelFormat, Clip, Insert, Route, SourceAudio, SourceId, TrackKind};
+        let mut s = openpt_model::Session::default();
+        s.edit.click = false;
+        let mut imp = vec![0.0f32; 48_000];
+        imp[6_000] = 0.5;
+        s.pool
+            .insert(SourceId(5), Arc::new(SourceAudio::new(openpt_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![imp.clone(), imp] })));
+        let b = s.add_bus("Print", ChannelFormat::Stereo);
+        let src = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let id = s.new_clip_id();
+        let tr = s.track_mut(src).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 48_000));
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        let mut ins = Insert::new("compressor");
+        ins.params.insert("lookahead".into(), 5.0);
+        ins.params.insert("ratio".into(), 1.0);
+        let m = &mut s.track_mut(master).unwrap().mixer;
+        (m.volume_db, m.inserts[0]) = (-6.0, Some(ins));
+        m.sends[0] = Some(openpt_model::SendSlot { level_db: 0.0, ..openpt_model::SendSlot::new(Route::Bus(b)) });
+        let print = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let m = &mut s.track_mut(print).unwrap().mixer;
+        (m.input, m.record_arm) = (Route::Bus(b), true);
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            late: Mutex::default(),
+            clock: Mutex::default(),
+            rec_anchor: Mutex::new(None),
+            ltc_reading: Mutex::new(None),
+            out_latency: std::sync::atomic::AtomicU64::new(0),
+        });
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+        let dir = std::env::temp_dir().join(format!("openpt-master-print-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rec = record::PrintRecorder::start(vec![(print, 2, dir.join("Print_01.wav"))], 48_000).unwrap();
+        let ring = CaptureRing::with_capacity(2, 16_384);
+        tx.send(Cmd::Prints(rec.taps())).unwrap();
+        tx.send(Cmd::Capture(Some(Arc::clone(&ring)))).unwrap();
+        tx.send(Cmd::Recording(true)).unwrap();
+        tx.send(Cmd::Play { from: 1_000, end: Some(9_000), looped: None }).unwrap();
+        let mut out = vec![0.0f32; 2 * 512];
+        for _ in 0..40 {
+            st.fill(&mut out, 2);
+        }
+        assert!(!shared.playing.load(Ordering::Relaxed));
+        assert_eq!(shared.position.load(Ordering::Relaxed), 9_000);
+        let latency = st.mix.latency as i64;
+        assert!(latency > 0);
+        assert_eq!(shared.rec_anchor.lock().unwrap().unwrap().0, 1_000 - latency);
+        let peak = |c: &[f32]| c.iter().position(|x| x.abs() > 0.1);
+        let bounced = ring.take();
+        assert_eq!((bounced[0].len(), peak(&bounced[0])), (8_000, Some(5_000)));
+        let (start, (takes, problem)) = rec.finish();
+        assert_eq!((start, takes.len(), problem), (Some(1_000), 1, None));
+        let printed = openpt_audio_io::decode(&std::fs::read(&takes[0].1).unwrap(), None).unwrap().1.channels;
+        assert_eq!((printed[0].len(), peak(&printed[0])), (8_000, Some(5_000)));
+        assert!(printed[0].iter().zip(&bounced[0]).all(|(x, y)| (x - y).abs() < 1e-4), "the print is the bounce");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prints_and_real_time_bounces_land_on_the_timeline() {
         use openpt_model::{ChannelFormat, Clip, Insert, Route, SourceAudio, SourceId, TrackKind};
         let mut s = openpt_model::Session::default();

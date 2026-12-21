@@ -55,11 +55,17 @@ fn main() {
     let held = Held::default();
     assert_eq!(post(content, 0x20, 0), [KeyEvent::Plugin { vk: 0x20, held }], "space in the plug-in, once despite the repeat");
     assert_eq!(post(top, 0x52, 0), [KeyEvent::Plugin { vk: 0x52, held }], "a letter");
-    assert_eq!(
-        post(content, 0x63, 0),
-        [KeyEvent::Pad { key: PadKey::Digit(3), down: true, held }, KeyEvent::Pad { key: PadKey::Digit(3), down: false, held }],
-        "keypad"
-    );
+    let pad = |key| [KeyEvent::Pad { key, down: true, held }, KeyEvent::Pad { key, down: false, held }];
+    let enter = 1 << 24;
+    assert_eq!(post(content, 0x0D, enter), pad(PadKey::Enter), "keypad enter with no value being typed");
+    assert_eq!(post(content, 0x6A, 0), pad(PadKey::Star), "keypad star");
+    for k in [0x31, 0x63, 0x6D, 0x6E, 0xBC, 0xBD, 0xBE] {
+        assert!(post(content, k, 0).is_empty(), "a value goes to the plug-in: {k:#x}");
+    }
+    assert!(post(content, 0x4B, 0).is_empty(), "the unit after a value");
+    assert_eq!(post(content, 0x20, 0), [KeyEvent::Plugin { vk: 0x20, held }], "space still plays");
+    assert!(post(content, 0x0D, enter).is_empty(), "keypad enter confirms the value");
+    assert_eq!(post(content, 0x4B, 0), [KeyEvent::Plugin { vk: 0x4B, held }], "letters are shortcuts again");
     assert!(post(content, 0x1B, 0).is_empty(), "escape stays in the plug-in");
     let edit = unsafe {
         CreateWindowExW(

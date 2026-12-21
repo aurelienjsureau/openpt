@@ -455,6 +455,8 @@ pub struct MixEngine {
     synced: (usize, usize, usize),
     order: Vec<usize>,
     aux_waves: Vec<(usize, usize)>,
+    master_busses: Vec<BusId>,
+    past_master: bool,
     pub latency: usize,
     track_latency: usize,
     pdc: bool,
@@ -558,6 +560,8 @@ impl MixEngine {
             synced: (0, 0, 0),
             order: Vec::new(),
             aux_waves: Vec::new(),
+            master_busses: Vec::new(),
+            past_master: false,
             latency: 0,
             track_latency: 0,
             pdc: false,
@@ -805,6 +809,7 @@ impl MixEngine {
             self.sync(s);
             self.order = processing_order(s);
             self.aux_waves = aux_waves(s, &self.order);
+            self.master_busses = master_busses(s);
             self.synced = key;
         }
     }
@@ -1040,6 +1045,18 @@ impl MixEngine {
         self.main_arrive = main_at;
         self.master_latency = lmax_m;
         self.latency = main_at + lmax_m;
+        if pdc {
+            for b in &self.master_busses {
+                let at = self.arrive.entry(*b).or_insert(0);
+                *at = (*at).max(self.latency);
+            }
+            for &i in &order {
+                let Some(t) = s.tracks.get(i).filter(|t| live(t) && self.follows_master(t)) else { continue };
+                let Route::Bus(b) = t.mixer.input else { continue };
+                let at = self.bus_latency(b).saturating_add(self.strips.get(&t.id).map_or(0, |st| st.latency));
+                self.aux_out.insert(t.id, at);
+            }
+        }
         let (offline, printing, monitor_only, recording) = (self.offline, self.printing, self.monitor_only, self.recording);
         let live_now = move |t: &Track| played_live(t, offline, printing, monitor_only, recording);
         let align = |t: &Track, st: &mut Strip| {
@@ -1097,7 +1114,7 @@ impl MixEngine {
             batch.clear();
             while let Some(&(_, i)) = waves.get(k).filter(|x| x.0 == wave) {
                 k += 1;
-                let Some(t) = s.tracks.get(i).filter(|t| live(t) && is_aux(t)) else { continue };
+                let Some(t) = s.tracks.get(i).filter(|t| live(t) && is_aux(t) && !self.follows_master(t)) else { continue };
                 if let Some(mut st) = self.strips.remove(&t.id) {
                     if st.scratch.len() < self.max_block {
                         st.scratch.resize(self.max_block, 0.0);
@@ -1131,11 +1148,17 @@ impl MixEngine {
         }
         self.work = batch;
         self.aux_waves = waves;
-        self.order = order;
-        self.solo_kept = kept;
         let mut late = self.main_arrive;
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
-            if let Some(strip) = self.strips.get_mut(&t.id) {
+            if let Some(mut strip) = self.strips.remove(&t.id) {
+                let pre_at = late;
+                if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+                    strip.pre.resize_with(self.main.len(), Vec::new);
+                    for (d, x) in strip.pre.iter_mut().zip(&self.main) {
+                        d.clear();
+                        d.extend_from_slice(x.get(..frames).unwrap_or(&[]));
+                    }
+                }
                 let v0 = volume_db_at(t, pos);
                 let v1 = volume_db_at(t, pos + frames as i64);
                 if self.split_objects {
@@ -1186,8 +1209,36 @@ impl MixEngine {
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, 0.0);
                 m.plugin_failures = strip.failures;
+                let waits: Vec<Option<usize>> = t.mixer.sends.iter().map(|x| self.master_wait(x.as_ref()?, pre_at, late)).collect();
+                self.route_sends(t, &mut strip, &waits, pos, frames);
+                self.strips.insert(t.id, strip);
             }
         }
+        self.past_master = true;
+        for &i in &order {
+            let Some(t) = s.tracks.get(i).filter(|t| live(t) && self.follows_master(t)) else { continue };
+            let Some(mut st) = self.strips.remove(&t.id) else { continue };
+            if st.scratch.len() < self.max_block {
+                st.scratch.resize(self.max_block, 0.0);
+            }
+            st.arrival = self.aux_out.get(&t.id).copied().unwrap_or(0).saturating_sub(st.latency);
+            let live_in = LiveInput {
+                input: &self.input,
+                midi_input: &self.midi_input,
+                routed: &self.midi_routed,
+                monitor_only: self.monitor_only,
+                recording: self.recording,
+            };
+            process_strip(s, t, &mut st, &self.busses, None, &live_in, pos, frames, any_solo);
+            let ch = st.buf.len();
+            st.align.set(0, ch);
+            st.align_pre.set(0, ch);
+            self.route_strip(s, t, &mut st, pos, frames);
+            self.strips.insert(t.id, st);
+        }
+        self.past_master = false;
+        self.order = order;
+        self.solo_kept = kept;
         let solo_path =
             if self.solo.listens() { s.outputs.iter().find(|o| !s.edit.afl_pfl_path.is_empty() && o.name == s.edit.afl_pfl_path) } else { None };
         if self.solo.listens() && solo_path.is_none() {
@@ -1382,24 +1433,29 @@ impl MixEngine {
         }
     }
 
-    fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
-        let out_wait = self.wait_for(t, &t.mixer.output);
-        let m = self.meters.entry(t.id).or_default();
-        m.measure(&strip.buf, frames, strip.gr);
-        m.heat_peak = strip.heat_peak;
-        m.plugin_failures = strip.failures;
-        m.latency = strip.latency as u32;
-        m.compensation = u32::try_from(strip.align.len() + out_wait).unwrap_or(u32::MAX);
-        let src_fmt = strip_format(t, strip.buf.len());
+    fn follows_master(&self, t: &Track) -> bool {
+        matches!(&t.mixer.input, Route::Bus(b) if self.master_busses.contains(b)) && reads_bus(t) && (t.kind != TrackKind::Audio || self.hears_bus(t))
+    }
+
+    fn master_wait(&self, snd: &openpt_model::SendSlot, pre_at: usize, post_at: usize) -> Option<usize> {
+        let from = if snd.pre_fader { pre_at } else { post_at };
+        match &snd.target {
+            Route::Bus(b) if !self.master_busses.contains(b) => None,
+            Route::Bus(b) if self.pdc => Some(self.bus_latency(*b).saturating_sub(from).min(MAX_LATENCY)),
+            Route::Bus(_) | Route::Hardware(_) => Some(0),
+            _ => None,
+        }
+    }
+
+    fn route_sends(&mut self, t: &Track, strip: &mut Strip, waits: &[Option<usize>], pos: Samples, frames: usize) {
+        let src_fmt = if t.kind == TrackKind::Master { self.main_fmt } else { strip_format(t, strip.buf.len()) };
         let law = self.pan_law;
-        let waits: Vec<usize> = t.mixer.sends.iter().map(|x| x.as_ref().map_or(0, |x| self.wait_for(t, &x.target))).collect();
         if strip.send_lines.len() < waits.len() {
             strip.send_lines.resize_with(waits.len(), DelayLine::default);
         }
-        strip.out_extra.set(out_wait, strip.buf.len());
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
-            let wait = waits.get(i).copied().unwrap_or(0);
+            let Some(wait) = waits.get(i).copied().flatten() else { continue };
             let ch = if snd.pre_fader { strip.pre.len() } else { strip.buf.len() };
             if let Some(line) = strip.send_lines.get_mut(i) {
                 line.set(wait, ch);
@@ -1444,6 +1500,21 @@ impl MixEngine {
             let m = build_matrix(src_fmt, src.len(), dst.fmt, dst.buf.len(), &PanSpec { stereo, surround }, law);
             apply_matrix(src, frames, &mut dst.buf, &m, gain);
         }
+    }
+
+    fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
+        let out_wait = self.wait_for(t, &t.mixer.output);
+        let m = self.meters.entry(t.id).or_default();
+        m.measure(&strip.buf, frames, strip.gr);
+        m.heat_peak = strip.heat_peak;
+        m.plugin_failures = strip.failures;
+        m.latency = strip.latency as u32;
+        m.compensation = u32::try_from(strip.align.len() + out_wait).unwrap_or(u32::MAX);
+        let src_fmt = strip_format(t, strip.buf.len());
+        let law = self.pan_law;
+        let waits: Vec<Option<usize>> = t.mixer.sends.iter().map(|x| x.as_ref().map(|x| self.wait_for(t, &x.target))).collect();
+        self.route_sends(t, strip, &waits, pos, frames);
+        strip.out_extra.set(out_wait, strip.buf.len());
         let src: &[Vec<f32>] = match &t.mixer.output {
             Route::Main | Route::Bus(_) | Route::Hardware(_) if strip.out_extra.len > 0 => {
                 if strip.outbuf.len() != strip.buf.len() {
@@ -1472,6 +1543,7 @@ impl MixEngine {
             }
         }
         let (dst, dst_fmt) = match &t.mixer.output {
+            Route::Main if self.past_master => return,
             Route::Main => (&mut self.main, self.main_fmt),
             Route::Bus(b) => match self.busses.get_mut(b) {
                 Some(d) => (&mut d.buf, d.fmt),
@@ -2200,6 +2272,23 @@ fn writes_bus(t: &Track, b: BusId) -> bool {
     to(&t.mixer.output)
         || t.mixer.sends.iter().flatten().any(|x| to(&x.target))
         || t.instrument.iter().chain(t.mixer.inserts.iter().flatten()).any(|i| i.multi_out && i.outputs.contains(&b))
+}
+
+fn master_busses(s: &Session) -> Vec<BusId> {
+    let (masters, tracks): (Vec<&Track>, Vec<&Track>) =
+        s.tracks.iter().filter(|t| !t.inactive && t.kind != TrackKind::Vca).partition(|t| t.kind == TrackKind::Master);
+    let mut out: Vec<BusId> = masters
+        .iter()
+        .flat_map(|t| t.mixer.sends.iter().flatten())
+        .filter_map(|x| if let Route::Bus(b) = &x.target { Some(*b) } else { None })
+        .filter(|b| {
+            let returned = tracks.iter().any(|t| t.kind != TrackKind::Audio && reads_bus(t) && t.mixer.input == Route::Bus(*b));
+            !returned || !tracks.iter().any(|t| writes_bus(t, *b))
+        })
+        .collect();
+    out.sort_unstable_by_key(|b| b.0);
+    out.dedup();
+    out
 }
 
 fn aux_waves(s: &Session, order: &[usize]) -> Vec<(usize, usize)> {
@@ -5022,6 +5111,42 @@ mod tests {
         s.track_mut(dst).unwrap().mixer.record_arm = false;
         eng.render(&s, 0, 512, &mut out);
         assert!(eng.midi_routed.is_empty());
+    }
+
+    #[test]
+    fn a_master_send_reaches_the_print_track_without_looping_into_the_mix() {
+        use openpt_model::SendSlot;
+        let mut s = Session::new("MasterSend", openpt_time::SampleRate::new(48_000).unwrap());
+        let src = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Tone"));
+        s.track_mut(src).unwrap().mixer.inserts[0] = Some(openpt_model::Insert::new("signal_generator"));
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        let peak = |o: &[Vec<f32>]| o[0].iter().fold(0f32, |m, x| m.max(x.abs()));
+        let play = |s: &Session| {
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.recording = true;
+            let mut out = vec![vec![0.0; 512]; 2];
+            for k in 0..4 {
+                eng.render(s, k * 512, 512, &mut out);
+            }
+            (eng, out)
+        };
+        let alone = play(&s).1;
+        assert!(peak(&alone) > 1e-3);
+        let bus = s.add_bus("Print", ChannelFormat::Stereo);
+        let print = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Print"));
+        s.track_mut(master).unwrap().mixer.sends[0] = Some(SendSlot { level_db: 0.0, ..SendSlot::new(Route::Bus(bus)) });
+        let m = &mut s.track_mut(print).unwrap().mixer;
+        (m.input, m.output, m.record_arm) = (Route::Bus(bus), Route::None, true);
+        for output in [Route::None, Route::Main] {
+            s.track_mut(print).unwrap().mixer.output = output;
+            let (eng, out) = play(&s);
+            assert_eq!(out, alone, "the mix does not change");
+            assert!(eng.meters.get(&print).unwrap().peak[0] > 1e-3, "the print track shows what it records");
+        }
+        let verb = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+        s.track_mut(verb).unwrap().mixer.input = Route::Bus(bus);
+        s.track_mut(src).unwrap().mixer.sends[0] = Some(SendSlot { level_db: 0.0, ..SendSlot::new(Route::Bus(bus)) });
+        assert!(peak(&play(&s).1) > peak(&alone) * 1.5, "an aux the tracks share keeps its return");
     }
 
     #[test]

@@ -52,9 +52,10 @@ pub mod vk {
 #[cfg(windows)]
 mod imp {
     use super::{Held, KeyEvent, PadKey};
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
@@ -65,6 +66,8 @@ mod imp {
     static START_USED: AtomicBool = AtomicBool::new(false);
     static TEXT_FOCUS: AtomicBool = AtomicBool::new(false);
     static CLICKED_TEXT: AtomicBool = AtomicBool::new(false);
+    static VALUE_KEY_AT: AtomicU64 = AtomicU64::new(0);
+    const VALUE_ENTRY_MS: u64 = 3000;
     static PLUGIN_TAKEN: Mutex<[bool; 256]> = Mutex::new([false; 256]);
     static QUEUE: Mutex<Vec<KeyEvent>> = Mutex::new(Vec::new());
     static TAKEN: Mutex<[bool; 256]> = Mutex::new([false; 256]);
@@ -162,6 +165,39 @@ mod imp {
         }
     }
 
+    fn writes_a_value(vk: u16) -> bool {
+        matches!(
+            vk,
+            0x30..=0x39
+                | VK_NUMPAD0..=VK_NUMPAD9
+                | VK_DECIMAL
+                | VK_ADD
+                | VK_SUBTRACT
+                | VK_OEM_PLUS
+                | VK_OEM_MINUS
+                | VK_OEM_COMMA
+                | VK_OEM_PERIOD
+        )
+    }
+
+    fn entering_a_value(vk: u16, held: Held) -> bool {
+        if held.ctrl || held.alt {
+            return false;
+        }
+        let now = unsafe { GetTickCount64() };
+        let started = VALUE_KEY_AT.load(Ordering::Relaxed);
+        let open = started != 0 && now.saturating_sub(started) < VALUE_ENTRY_MS;
+        if vk == VK_RETURN {
+            VALUE_KEY_AT.store(0, Ordering::Relaxed);
+            return open;
+        }
+        let part = writes_a_value(vk) || (open && matches!(vk, 0x41..=0x5A));
+        if part {
+            VALUE_KEY_AT.store(now, Ordering::Relaxed);
+        }
+        part
+    }
+
     fn plugin_key(focus: HWND, vk: u16, info: u32, pressed: bool) -> bool {
         let slot = usize::from(vk & 0xFF);
         let pad = pad_key(vk, info & (1 << 24) != 0);
@@ -179,7 +215,7 @@ mod imp {
         if matches!(vk, VK_ESCAPE | VK_RETURN) {
             CLICKED_TEXT.store(false, Ordering::Relaxed);
         }
-        if down(VK_LWIN) || down(VK_RWIN) || (pad.is_none() && stays_in_plugin(vk, held)) || typing_in_plugin(focus) {
+        if down(VK_LWIN) || down(VK_RWIN) || (pad.is_none() && stays_in_plugin(vk, held)) || typing_in_plugin(focus) || entering_a_value(vk, held) {
             return false;
         }
         if let Ok(mut t) = PLUGIN_TAKEN.lock() {
@@ -196,7 +232,10 @@ mod imp {
         if code == HC_ACTION as i32 && wparam as u32 & PM_REMOVE != 0 {
             let msg = unsafe { &mut *(lparam as *mut MSG) };
             match msg.message {
-                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if in_plugin_window(msg.hwnd) => CLICKED_TEXT.store(text_cursor(), Ordering::Relaxed),
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if in_plugin_window(msg.hwnd) => {
+                    CLICKED_TEXT.store(text_cursor(), Ordering::Relaxed);
+                    VALUE_KEY_AT.store(0, Ordering::Relaxed);
+                }
                 WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if in_plugin_window(msg.hwnd) => {
                     let pressed = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
                     if plugin_key(msg.hwnd, msg.wParam as u16, msg.lParam as u32, pressed) {
