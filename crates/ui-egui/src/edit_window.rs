@@ -2260,16 +2260,27 @@ fn grid_veil(line: Color32, bg: Color32) -> Color32 {
     Color32::from_rgba_unmultiplied(top(0), top(1), top(2), (a * 255.0).round() as u8)
 }
 
+fn in_selected_range(s: &Session, track: TrackId, clip: &Clip) -> bool {
+    let sel = s.edit.selection;
+    s.edit.selected_tracks.contains(&track) && !sel.is_empty() && sel.start <= clip.start && sel.end >= clip.end()
+}
+
+fn clips_to_drag(s: &Session, track: TrackId, grabbed: &Clip) -> Vec<ClipId> {
+    if s.edit.selected_clips.contains(&grabbed.id) {
+        s.edit.selected_clips.clone()
+    } else if in_selected_range(s, track, grabbed) {
+        s.tracks.iter().flat_map(|t| t.clips().iter().filter(|c| in_selected_range(s, t.id, c)).map(|c| c.id)).collect()
+    } else {
+        vec![grabbed.id]
+    }
+}
+
 fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, clip: &Clip, tl: Rect, lane: Rect, dim: bool) {
     let _prof = crate::prof::scope("clip");
     let x0 = x_of(s, tl, clip.start);
     let x1 = x_of(s, tl, clip.end()).max(x0 + 1.0);
     let r = Rect::from_min_max(pos2(x0, lane.min.y + 1.0), pos2(x1, lane.max.y - 1.0));
-    let selected = s.edit.selected_clips.contains(&clip.id)
-        || (s.edit.selected_tracks.contains(&track.id)
-            && !s.edit.selection.is_empty()
-            && s.edit.selection.start <= clip.start
-            && s.edit.selection.end >= clip.end());
+    let selected = s.edit.selected_clips.contains(&clip.id) || in_selected_range(s, track.id, clip);
     let color = clip.color.unwrap_or(track.color);
     let (mut body, _, mut wave) = clip_colors(color, selected);
     if clip.muted || dim {
@@ -3092,7 +3103,7 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
                 (!clips.is_empty()).then_some(Gesture::MoveClips { clips, grab_at: at_origin, delta: 0, from_track: track.id, to_track: track.id })
             }
             Tool::Grabber => hit.as_ref().map(|c| {
-                let clips = if s.edit.selected_clips.contains(&c.id) { s.edit.selected_clips.clone() } else { vec![c.id] };
+                let clips = clips_to_drag(&s, track.id, c);
                 Gesture::MoveClips { clips, grab_at: at_origin, delta: 0, from_track: track.id, to_track: track.id }
             }),
             Tool::Trim => hit.as_ref().map(|c| match near_edge(c) {

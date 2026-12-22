@@ -264,6 +264,23 @@ fn dragging_clips_on_two_tracks_moves_both_down_a_track() {
 }
 
 #[test]
+fn dragging_a_clip_inside_a_range_selected_across_tracks_moves_every_covered_clip() {
+    let lanes: &[&[(i64, i64)]] = &[&[(SEC, SEC), (5 * SEC, SEC)], &[(SEC, SEC)], &[(SEC, SEC)]];
+    let (mut app, ctx, t, ids) = tracks("slip", "grabber", lanes);
+    let at = point(&app, t[0], SEC * 11 / 2);
+    click(&ctx, &mut app, at);
+    app.engine.execute("edit.tool", &json!({"tool": "selector"})).unwrap();
+    let (from, to) = (point(&app, t[0], SEC / 2), point(&app, t[1], SEC * 5 / 2));
+    drag_between(&ctx, &mut app, from, to);
+    app.engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    drag(&ctx, &mut app, t[1], SEC * 3 / 2, SEC * 5 / 2);
+    let now = starts(&app, &ids);
+    assert!((now[0] - 2 * SEC).abs() < 4000, "{now:?}");
+    assert_eq!(now[2], now[0]);
+    assert_eq!((now[1], now[3]), (5 * SEC, SEC));
+}
+
+#[test]
 fn shuffle_drags_of_clips_on_two_tracks_land_on_the_grabbed_tracks_boundaries() {
     let lanes: [&[(i64, i64)]; 2] = [&[(4 * SEC, SEC), (5 * SEC, 3 * SEC), (17 * SEC / 2, SEC / 2)], &[(0, SEC), (SEC, 6 * SEC)]];
     let (mut app, ctx, t, ids) = tracks("shuffle", "grabber", &lanes);
