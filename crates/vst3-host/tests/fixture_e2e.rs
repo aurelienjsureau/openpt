@@ -125,8 +125,9 @@ fn synth_plays_notes_at_their_offsets() {
     assert!(io[0][49].abs() < 1e-6 && (io[0][50] - 1.0).abs() < 1e-6 && (io[0][95] - 1.0).abs() < 1e-6);
     p.prepare(48_000.0, 64, 1);
     let mut mono = vec![vec![0.0f32; 64]];
+    p.note_on(0, 62, 127);
     p.process(&mut mono, 64);
-    assert!(mono[0].iter().all(|&x| (x - 1.0).abs() < 1e-6), "the note is still held");
+    assert!(mono[0].iter().all(|&x| (x - 1.0).abs() < 1e-6), "a mono strip hears the synth");
 }
 
 #[test]
@@ -283,4 +284,18 @@ fn a_plugin_without_ara_declines_the_binding() {
     p.prepare(48_000.0, 64, 2);
     let mut io = vec![vec![0.5f32; 64], vec![0.5f32; 64]];
     p.process(&mut io, 64);
+}
+
+#[test]
+fn reset_silences_what_the_plugin_still_holds() {
+    let mut p = openpt_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.midi(0, [0xB0, 7, 127]);
+    p.process(&mut io, 64);
+    p.process(&mut io, 64);
+    assert!(io[0].iter().all(|x| *x > 0.9), "the level is held inside the plugin");
+    p.reset();
+    p.process(&mut io, 64);
+    assert!(io[0].iter().all(|x| x.abs() < 1e-6), "{:?}", &io[0][..4]);
 }

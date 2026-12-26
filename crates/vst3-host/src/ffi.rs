@@ -1596,6 +1596,18 @@ fn channel_context(controller: Option<&ComPtr<sv::IEditController>>, component: 
 }
 
 impl Instance {
+    pub fn restart(&mut self) {
+        if !std::mem::take(&mut self.processing) || self.crashed.is_some() {
+            return;
+        }
+        let Some(p) = self.processor.clone() else { return };
+        if let Err(code) = guarded(|| unsafe { p.setProcessing(0) }) {
+            self.crashed = Some(code);
+            self.bundle.mark_leaked();
+            log::error!("plug-in crashed in setProcessing (exception {code:#010x}); it is switched off");
+        }
+    }
+
     pub fn shutdown(&mut self) {
         if self.processing {
             if let Some(p) = self.processor() {

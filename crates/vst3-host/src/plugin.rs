@@ -224,7 +224,10 @@ impl Plugin for Vst3Plugin {
     }
 
     fn reset(&mut self) {
-        self.notes.clear();
+        self.inst.restart();
+        self.all_notes_off();
+        self.notes.retain(|e| matches!(e, NoteEvent::Off { .. }));
+        self.notes.iter_mut().for_each(|e| e.set_time(0));
         self.controls.clear();
         self.held = [false; 128];
     }

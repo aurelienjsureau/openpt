@@ -492,7 +492,10 @@ impl IAudioProcessorTrait for Synth {
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
         kResultOk
     }
-    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
+        if state == 0 {
+            self.level.store(0, Ordering::Relaxed);
+        }
         kResultOk
     }
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {

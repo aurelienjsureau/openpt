@@ -251,6 +251,8 @@ struct AudioState {
     fold: [(f32, f32); MAX_CHANNELS],
     pending_len: usize,
     read: f64,
+    resampler: Resampler,
+    resample_us: u64,
     device_rate: f64,
     input: Option<Arc<record::InputRing>>,
     capture: Option<(Arc<CaptureRing>, Option<usize>)>,
@@ -272,6 +274,67 @@ struct AudioState {
     wrapped: bool,
     ltc_out: Option<(usize, sync::LtcEncoder)>,
     ltc_in: Option<(usize, sync::LtcDecoder)>,
+}
+
+const HALF_MAX: usize = 128;
+const HISTORY: usize = 2 * HALF_MAX;
+
+struct Resampler {
+    table: openpt_dsp::offline::SincTable,
+    kernel: Vec<f32>,
+    history: Vec<[f32; HISTORY]>,
+    cutoff: f64,
+    half: usize,
+}
+
+impl Resampler {
+    fn new() -> Self {
+        Resampler {
+            table: openpt_dsp::offline::SincTable::new(1.0),
+            kernel: Vec::with_capacity(HISTORY),
+            history: vec![[0.0; HISTORY]; 64],
+            cutoff: 1.0,
+            half: 0,
+        }
+    }
+
+    fn set_step(&mut self, step: f64) {
+        if step == 1.0 {
+            self.half = 0;
+            return;
+        }
+        let zc = openpt_dsp::offline::SINC_ZC;
+        self.cutoff = if step > 1.0 { 0.94 / step } else { 0.97 }.max(zc / HALF_MAX as f64);
+        self.half = ((zc / self.cutoff).ceil() as usize).min(HALF_MAX);
+    }
+
+    fn keep(&mut self, block: &[Vec<f32>], len: usize) {
+        for (h, c) in self.history.iter_mut().zip(block) {
+            let src = c.get(..len).unwrap_or(c);
+            let n = src.len().min(HISTORY);
+            h.copy_within(n.., 0);
+            if let (Some(d), Some(x)) = (h.get_mut(HISTORY - n..), src.get(src.len() - n..)) {
+                d.copy_from_slice(x);
+            }
+        }
+    }
+
+    fn aim(&mut self, frac: f64) {
+        self.kernel.clear();
+        let first = 1.0 - self.half as f64 - frac;
+        self.kernel.extend((0..2 * self.half).map(|k| self.table.at((first + k as f64) * self.cutoff) * self.cutoff as f32));
+    }
+
+    fn sample(&self, c: usize, x: &[f32], at: usize) -> f32 {
+        if self.half == 0 {
+            return x.get(at).copied().unwrap_or(0.0);
+        }
+        let before = self.kernel.len().saturating_sub(at + 1);
+        let (old, new) = self.kernel.split_at(before);
+        let dot = |k: &[f32], x: &[f32]| k.iter().zip(x).map(|(a, b)| a * b).sum::<f32>();
+        let past = self.history.get(c).and_then(|h| h.get(HISTORY - before..)).unwrap_or(&[]);
+        dot(old, past) + dot(new, x.get((at + 1).saturating_sub(self.kernel.len())..).unwrap_or(&[]))
+    }
 }
 
 struct PrintFeed {
@@ -341,6 +404,8 @@ impl AudioState {
             monitor: None,
             pending_len: 0,
             read: 0.0,
+            resampler: Resampler::new(),
+            resample_us: 0,
             device_rate,
             input: None,
             capture: None,
@@ -402,8 +467,7 @@ impl AudioState {
                     let nch = self.wanted_channels(&s);
                     if self.pending.len() != nch {
                         self.pending = vec![vec![0.0; BLOCK]; nch];
-                        self.pending_len = 0;
-                        self.read = 0.0;
+                        self.restart_output();
                     }
                     self.fold = fold_gains(&s);
                     self.fold_channels = main_channels(&s);
@@ -420,8 +484,7 @@ impl AudioState {
                     self.looped = looped.filter(|r| r.len() > 64);
                     self.playing = true;
                     self.wrapped = false;
-                    self.pending_len = 0;
-                    self.read = 0.0;
+                    self.restart_output();
                     self.stream_start_us = 0;
                     self.rendered_samples = 0;
                     self.mix.reset();
@@ -443,8 +506,7 @@ impl AudioState {
                 }
                 Cmd::Locate(at) => {
                     self.pos = at;
-                    self.pending_len = 0;
-                    self.read = 0.0;
+                    self.restart_output();
                     self.stream_start_us = 0;
                     self.rendered_samples = 0;
                     self.mix.reset();
@@ -464,6 +526,12 @@ impl AudioState {
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
+    }
+
+    fn restart_output(&mut self) {
+        self.pending_len = 0;
+        self.read = 0.0;
+        self.resampler.history.iter_mut().for_each(|h| h.fill(0.0));
     }
 
     fn wanted_channels(&self, s: &Session) -> usize {
@@ -519,9 +587,9 @@ impl AudioState {
             return;
         }
         let mut anchor = None;
+        let heard_us = self.cb_us + self.out_latency_us + self.resample_us + (self.cb_frame as f64 * 1_000_000.0 / self.device_rate.max(1.0)) as u64;
+        let speed = f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0;
         if self.playing {
-            let heard_us = self.cb_us + self.out_latency_us + (self.cb_frame as f64 * 1_000_000.0 / self.device_rate.max(1.0)) as u64;
-            let speed = f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0;
             if let Ok(mut c) = self.shared.clock.try_lock() {
                 *c = ClockPoint { pos: self.pos, heard_us, playing: true, rate: self.session.sample_rate.as_f64(), speed };
             }
@@ -570,7 +638,12 @@ impl AudioState {
                     && self.playing
                     && let Some(rec_ring) = &self.midi_record
                 {
-                    let heard = self.pos.saturating_add(sample_offset as i64).saturating_sub(self.mix.latency as i64);
+                    let since = if ev.timestamp_us > 0 {
+                        ((ev.timestamp_us as f64 - heard_us as f64) * sr * speed / 1_000_000.0).round() as i64
+                    } else {
+                        sample_offset as i64
+                    };
+                    let heard = self.pos.saturating_add(since).saturating_sub(self.mix.latency as i64);
                     let at_sample = match self.looped {
                         Some(l) if heard < l.start && self.wrapped => heard.saturating_add(l.len()),
                         _ => heard,
@@ -692,8 +765,7 @@ impl AudioState {
                 self.latency_probe = false;
                 let n = 64.min(BLOCK);
                 self.mix.render(&self.session, self.pos, n, &mut self.pending);
-                self.pending_len = 0;
-                self.read = 0.0;
+                self.restart_output();
                 self.send_garbage();
                 if let Ok(mut m) = self.shared.meters.try_lock() {
                     for (k, v) in &self.mix.meters {
@@ -718,6 +790,11 @@ impl AudioState {
         let step = self.session.sample_rate.as_f64() / self.device_rate.max(1.0) * speed.clamp(0.0625, 4.0);
         let callback_frames = out.len() / channels;
         let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
+        self.resampler.set_step(step);
+        if self.resampler.half == 0 {
+            self.read = self.read.floor();
+        }
+        self.resample_us = (self.resampler.half as f64 / step * 1_000_000.0 / self.device_rate.max(1.0)) as u64;
         for (index, frame) in out.chunks_mut(channels).enumerate() {
             self.cb_frame = index;
             while self.read >= self.pending_len as f64 {
@@ -725,22 +802,21 @@ impl AudioState {
                 if !self.playing && !monitoring {
                     break;
                 }
+                self.resampler.keep(&self.pending, self.pending_len);
                 self.render_next(quantum);
                 if self.pending_len == 0 {
                     break;
                 }
             }
             let i0 = self.read.floor() as usize;
-            let fr = (self.read - i0 as f64) as f32;
+            self.resampler.aim(self.read - i0 as f64);
             let sounding = self.playing || monitoring;
             let nch = self.pending.len();
             let main_nch = self.fold_channels;
             let main_off = self.mix.main_offset;
             let sample = |c: usize| {
                 let ch = self.pending.get(c);
-                let a = ch.and_then(|v| v.get(i0)).copied().unwrap_or(0.0);
-                let b = ch.and_then(|v| v.get(i0 + 1)).copied().unwrap_or(a);
-                a + (b - a) * fr
+                ch.map_or(0.0, |v| self.resampler.sample(c, v, i0))
             };
             if (main_nch > 2 && channels < main_nch) || channels < main_off + main_nch {
                 let (mut l, mut r) = (0.0f32, 0.0f32);
@@ -1890,11 +1966,13 @@ mod tests {
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("vst3:does.not.exist"));
         s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("gain"));
-        assert!(side.prepare(&s).is_empty(), "the plugin is not installed; built-ins stay with the engine");
+        let made: Vec<(usize, String)> = side.prepare(&s).into_iter().map(|p| (p.slot, p.id)).collect();
+        assert_eq!(made, vec![(1, "gain".to_string())], "the plugin is not installed; the built-in is made here, off the audio thread");
         assert_eq!(side.shadow.get(&(t, 0)), Some(&("vst3:does.not.exist".to_string(), 1, false)));
         assert!(side.prepare(&s).is_empty());
-        assert_eq!(side.shadow.len(), 1, "failures are remembered, not retried every update");
+        assert_eq!(side.shadow.len(), 2, "failures are remembered, not retried every update");
         s.track_mut(t).unwrap().mixer.inserts[0] = None;
+        s.track_mut(t).unwrap().mixer.inserts[1] = None;
         side.prepare(&s);
         assert!(side.shadow.is_empty());
     }
@@ -2283,5 +2361,107 @@ mod tests {
         let printed = openpt_audio_io::decode(&std::fs::read(&takes[0].1).unwrap(), None).unwrap().1.channels;
         assert_eq!((printed[0].len(), peak(&printed[0])), (8_000, Some(5_000)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bench(s: openpt_model::Session, device_rate: f64) -> (Sender<Cmd>, Arc<Shared>, AudioState) {
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            late: Mutex::default(),
+            clock: Mutex::default(),
+            rec_anchor: Mutex::new(None),
+            ltc_reading: Mutex::new(None),
+            out_latency: std::sync::atomic::AtomicU64::new(0),
+        });
+        let (tx, rx) = channel();
+        let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), device_rate, channel().0);
+        (tx, shared, st)
+    }
+
+    #[test]
+    fn a_converted_sine_stays_clean_across_blocks() {
+        use openpt_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+        for (session, device, speed, hz) in [
+            (44_100u32, 48_000.0, 1000, 1_000.0),
+            (44_100, 48_000.0, 1000, 15_000.0),
+            (48_000, 48_000.0, 500, 1_000.0),
+            (96_000, 48_000.0, 1000, 5_000.0),
+        ] {
+            for block in [64usize, 480, 512] {
+                let mut s = openpt_model::Session::new("t", openpt_time::SampleRate::new(session).unwrap());
+                s.edit.click = false;
+                let w = std::f64::consts::TAU * hz / f64::from(session);
+                let x: Vec<f32> = (0..session as usize).map(|i| (0.5 * (w * i as f64).sin()) as f32).collect();
+                let n = x.len() as i64;
+                s.pool.insert(
+                    SourceId(5),
+                    Arc::new(SourceAudio::new(openpt_audio_io::AudioBuffer { sample_rate: session, channels: vec![x.clone(), x] })),
+                );
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+                let id = s.new_clip_id();
+                s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, n));
+                let (tx, shared, mut st) = bench(s, device);
+                shared.speed.store(speed, Ordering::Relaxed);
+                tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+                let mut left = Vec::new();
+                let mut out = vec![0.0f32; 2 * block];
+                while left.len() < 16_384 {
+                    st.fill(&mut out, 2);
+                    left.extend(out.chunks(2).map(|f| f64::from(f[0])));
+                }
+                let y = &left[2_048..14_336];
+                let w = std::f64::consts::TAU * hz * f64::from(speed) / 1000.0 / device;
+                let (mut ss, mut cc, mut sc, mut ys, mut yc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                for (i, v) in y.iter().enumerate() {
+                    let (a, b) = (w * i as f64).sin_cos();
+                    (ss, cc, sc, ys, yc) = (ss + a * a, cc + b * b, sc + a * b, ys + v * a, yc + v * b);
+                }
+                let det = ss * cc - sc * sc;
+                let (p, q) = ((ys * cc - yc * sc) / det, (yc * ss - ys * sc) / det);
+                let worst = y.iter().enumerate().map(|(i, v)| (v - p * (w * i as f64).sin() - q * (w * i as f64).cos()).abs()).fold(0.0, f64::max);
+                let level = p.hypot(q);
+                assert!((level - 0.5).abs() < 0.005, "{session}->{device} x{speed} {hz} Hz block {block}: level {level}");
+                assert!(worst < 5e-4, "{session}->{device} x{speed} {hz} Hz block {block}: residue {worst}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_is_recorded_where_the_player_heard_the_music() {
+        use crate::midi::{MidiInputRing, MidiRecordRing};
+        use openpt_midi::LiveMidiEvent;
+        use openpt_model::{ChannelFormat, TrackKind};
+        for block in [64u64, 512] {
+            let mut s = openpt_model::Session::default();
+            let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+            s.track_mut(t).unwrap().mixer.record_arm = true;
+            let (tx, _shared, mut st) = bench(s, 48_000.0);
+            let (input, rec) = (Arc::new(MidiInputRing::new(64)), Arc::new(MidiRecordRing::new(64)));
+            tx.send(Cmd::MidiInput(Arc::clone(&input))).unwrap();
+            tx.send(Cmd::MidiRecord(Arc::clone(&rec))).unwrap();
+            tx.send(Cmd::Recording(true)).unwrap();
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            let (origin, latency) = (1_000_000u64, 10_000u64);
+            st.out_latency_us = latency;
+            let mut out = vec![0.0f32; 2 * block as usize];
+            let heard = [4_800u64, 9_700, 14_411];
+            for k in 0..40_000 / block {
+                st.cb_us = origin + k * block * 1_000_000 / 48_000;
+                for h in heard {
+                    let at = origin + latency + h * 1_000_000 / 48_000;
+                    if at <= st.cb_us && at + block * 1_000_000 / 48_000 > st.cb_us {
+                        input.push(LiveMidiEvent { port_id: 0, timestamp_us: at, len: 3, data: [0x90, 60, 100] });
+                    }
+                }
+                st.fill(&mut out, 2);
+            }
+            let got: Vec<i64> = std::iter::from_fn(|| rec.pop()).map(|e| e.at_sample).collect();
+            assert_eq!(got.len(), heard.len(), "block {block}: {got:?}");
+            for (g, h) in got.iter().zip(heard) {
+                assert!((g - h as i64).abs() <= 2, "block {block}: recorded at {g}, played on {h}");
+            }
+        }
     }
 }

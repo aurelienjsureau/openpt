@@ -114,16 +114,16 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-const SINC_ZC: f64 = 32.0;
+pub const SINC_ZC: f64 = 32.0;
 const SINC_RES: usize = 512;
 
-struct SincTable {
+pub struct SincTable {
     table: Vec<f32>,
     half_width: f64,
 }
 
 impl SincTable {
-    fn new(cutoff: f64) -> Self {
+    pub fn new(cutoff: f64) -> Self {
         let cutoff = cutoff.clamp(0.01, 1.0);
         let half_width = SINC_ZC / cutoff;
         let n = (half_width * SINC_RES as f64).ceil() as usize + 2;
@@ -146,7 +146,7 @@ impl SincTable {
     }
 
     #[inline]
-    fn at(&self, t: f64) -> f32 {
+    pub fn at(&self, t: f64) -> f32 {
         let pos = t.abs() * SINC_RES as f64;
         let i = pos as usize;
         let f = (pos - i as f64) as f32;

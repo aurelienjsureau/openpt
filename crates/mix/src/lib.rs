@@ -63,19 +63,19 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
     for t in s.tracks.iter().filter(|t| !t.is_frozen()) {
         let ch = strip_channels(t, main_ch);
         for (i, ins) in t.mixer.inserts.iter().enumerate() {
-            if let Some(ins) = ins
-                && is_third_party(&ins.plugin)
-            {
-                out.push(InstanceSpec { track: t.id, slot: i, id: ins.instance_id(), ch, state: ins.state_bytes() });
+            if let Some(ins) = ins {
+                out.push(InstanceSpec { track: t.id, slot: i, id: ins.instance_id(), ch, state: hosted_state(ins) });
             }
         }
-        if let Some(ins) = &t.instrument
-            && is_third_party(&ins.plugin)
-        {
-            out.push(InstanceSpec { track: t.id, slot: INSTRUMENT_SLOT, id: ins.instance_id(), ch: ch.max(2), state: ins.state_bytes() });
+        if let Some(ins) = &t.instrument {
+            out.push(InstanceSpec { track: t.id, slot: INSTRUMENT_SLOT, id: ins.instance_id(), ch: ch.max(2), state: hosted_state(ins) });
         }
     }
     out
+}
+
+fn hosted_state(ins: &openpt_model::Insert) -> Option<Vec<u8>> {
+    if is_third_party(&ins.plugin) { ins.state_bytes() } else { None }
 }
 
 pub struct NewInstance {
@@ -335,6 +335,8 @@ struct Strip {
     midi_out: Vec<(usize, [u8; 3])>,
     midi_lat: Vec<usize>,
     midi_pos: Samples,
+    gain: Option<f32>,
+    send_gains: Vec<Option<f32>>,
 }
 
 const MAX_LATENCY: usize = 1 << 20;
@@ -431,6 +433,8 @@ impl Strip {
             midi_out: Vec::with_capacity(512),
             midi_lat: Vec::with_capacity(512),
             midi_pos: 0,
+            gain: None,
+            send_gains: Vec::new(),
             extra_align: Vec::new(),
             heat: openpt_dsp::heat::Heat::default(),
         }
@@ -514,17 +518,18 @@ impl SlotCtx<'_> {
 
     fn make(&mut self, t: TrackId, idx: usize, ins: &openpt_model::Insert, ch: usize) -> Option<PluginSlot> {
         let third = is_third_party(&ins.plugin);
-        let (plugin, state_loaded) = if third && self.external {
-            match self.adopt.remove(&(t, idx)) {
-                Some(p) if ins.is_instance(&p.id) && p.ch == ch => Some((p.plugin, p.state_loaded)),
-                Some(p) => {
-                    self.retired.push(p.plugin);
-                    None
-                }
-                None => None,
+        let prepared = match self.adopt.remove(&(t, idx)).filter(|_| self.external) {
+            Some(p) if ins.is_instance(&p.id) && p.ch == ch => Some((p.plugin, p.state_loaded)),
+            Some(p) => {
+                self.retired.push(p.plugin);
+                None
             }
+            None => None,
+        };
+        let (plugin, state_loaded) = if prepared.is_some() || (third && self.external) {
+            prepared
         } else {
-            let state = if third { ins.state_bytes() } else { None };
+            let state = hosted_state(ins);
             let id = ins.instance_id();
             let ara = if third && id.starts_with("vst3:") { ara_track(self.session, t) } else { None };
             create_instance_with(&id, state.as_deref(), self.sr, self.mb, ch, ara.as_ref(), !self.external)
@@ -678,6 +683,8 @@ impl MixEngine {
             }
             s.held.clear();
             s.chase = true;
+            s.gain = None;
+            s.send_gains.clear();
             s.align.clear();
             s.align_pre.clear();
             s.out_extra.clear();
@@ -1159,13 +1166,18 @@ impl MixEngine {
                         d.extend_from_slice(x.get(..frames).unwrap_or(&[]));
                     }
                 }
-                let v0 = volume_db_at(t, pos);
-                let v1 = volume_db_at(t, pos + frames as i64);
+                let gain = GainRamp::new(
+                    volume_db_at(t, pos.saturating_sub(1)),
+                    (volume_db_at(t, pos), volume_db_at(t, pos + frames as i64)),
+                    frames,
+                    frames,
+                    &mut strip.gain,
+                );
                 if self.split_objects {
                     for c in self.object_feeds.iter_mut().flatten() {
                         if let Some(c) = c.get_mut(..frames) {
                             for (i, x) in c.iter_mut().enumerate() {
-                                *x *= lerp_gain(v0, v1, i, frames);
+                                *x *= gain.at(i);
                             }
                         }
                     }
@@ -1173,7 +1185,7 @@ impl MixEngine {
                 for (dst, src) in strip.buf.iter_mut().zip(self.main.iter()) {
                     if let (Some(d), Some(sr)) = (dst.get_mut(..frames), src.get(..frames)) {
                         for (i, (d, x)) in d.iter_mut().zip(sr).enumerate() {
-                            *d = x * lerp_gain(v0, v1, i, frames);
+                            *d = x * gain.at(i);
                         }
                     }
                 }
@@ -1453,6 +1465,7 @@ impl MixEngine {
         if strip.send_lines.len() < waits.len() {
             strip.send_lines.resize_with(waits.len(), DelayLine::default);
         }
+        strip.send_gains.resize(waits.len(), None);
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
             let Some(wait) = waits.get(i).copied().flatten() else { continue };
@@ -1469,12 +1482,26 @@ impl MixEngine {
                     line.process(&mut strip.send_buf, frames);
                 }
             }
-            if send_muted(t, i, snd.mute, pos) || strip.muted {
-                continue;
+            let muted = send_muted(t, i, snd.mute, pos) || strip.muted;
+            let level_at = |at| if muted { openpt_dsp::MIN_DB } else { send_level(t, i, snd.level_db, at) };
+            let lvl = level_at(pos);
+            let mut gain = db_to_gain(lvl);
+            let Some(last) = strip.send_gains.get_mut(i) else { continue };
+            let ramp = GainRamp::new(level_at(pos.saturating_sub(1)), (lvl, lvl), 0, frames, last);
+            let moving = ramp.jump != 0.0;
+            if moving {
+                if wait == 0 {
+                    let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
+                    strip.send_buf.resize_with(src.len(), Vec::new);
+                    for (d, x) in strip.send_buf.iter_mut().zip(src) {
+                        d.clear();
+                        d.extend_from_slice(x.get(..frames).unwrap_or(&[]));
+                    }
+                }
+                ramp.apply(&mut strip.send_buf, frames);
+                gain = 1.0;
             }
-            let lvl = send_level(t, i, snd.level_db, pos);
-            let gain = db_to_gain(lvl);
-            let src = if wait > 0 {
+            let src = if wait > 0 || moving {
                 &strip.send_buf
             } else if snd.pre_fader {
                 &strip.pre
@@ -1873,6 +1900,8 @@ fn process_strip(
         }
     }
     let last = pos.saturating_add(frames.saturating_sub(1) as i64);
+    let before = pos.saturating_sub(1);
+    let mut vb = volume_db_at(t, before);
     let mut v0 = volume_db_at(t, pos);
     let mut v1 = volume_db_at(t, last);
     if let Some(l) = t
@@ -1881,24 +1910,20 @@ fn process_strip(
         .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
         .filter(|l| !l.points.is_empty())
     {
+        vb += l.value_at(before, 0.0);
         v0 += l.value_at(pos, 0.0);
         v1 += l.value_at(last, 0.0);
     }
     for vca in vca_chain(s, t) {
+        vb += volume_db_at(vca, before);
         v0 += volume_db_at(vca, pos);
         v1 += volume_db_at(vca, last);
         if muted_at(vca, pos) {
             strip.muted = true;
         }
     }
-    let (g0, g1) = if strip.muted { (-144.0, -144.0) } else { (v0.min(12.0), v1.min(12.0)) };
-    for c in strip.buf.iter_mut() {
-        for i in 0..frames {
-            if let Some(x) = c.get_mut(i) {
-                *x *= lerp_gain(g0, g1, i, frames.saturating_sub(1));
-            }
-        }
-    }
+    let (gb, g0, g1) = if strip.muted { (-144.0, -144.0, -144.0) } else { (vb.min(12.0), v0.min(12.0), v1.min(12.0)) };
+    GainRamp::new(gb, (g0, g1), frames.saturating_sub(1), frames, &mut strip.gain).apply(&mut strip.buf, frames);
 }
 
 fn contain_failure(slot: &mut PluginSlot, buf: &mut [Vec<f32>], frames: usize) -> bool {
@@ -3085,10 +3110,37 @@ pub fn send_muted(t: &Track, i: usize, base: bool, pos: Samples) -> bool {
     base
 }
 
-fn lerp_gain(db0: f32, db1: f32, i: usize, n: usize) -> f32 {
-    let g0 = db_to_gain(db0);
-    let g1 = db_to_gain(db1);
-    if n == 0 { g0 } else { g0 + (g1 - g0) * (i as f32 / n as f32) }
+const DECLICK: usize = 256;
+
+struct GainRamp {
+    g0: f32,
+    slope: f32,
+    jump: f32,
+    settle: usize,
+}
+
+impl GainRamp {
+    fn new(db_before: f32, (db0, db1): (f32, f32), n: usize, frames: usize, last: &mut Option<f32>) -> GainRamp {
+        let (g0, g1) = (db_to_gain(db0), db_to_gain(db1));
+        let slope = if n == 0 { 0.0 } else { (g1 - g0) / n as f32 };
+        let end = g0 + slope * frames.saturating_sub(1) as f32;
+        let jump = last.replace(end).map_or(0.0, |l| l - db_to_gain(db_before));
+        GainRamp { g0, slope, jump: if jump.abs() < 1e-6 { 0.0 } else { jump }, settle: frames.clamp(1, DECLICK) }
+    }
+
+    #[inline]
+    fn at(&self, i: usize) -> f32 {
+        let g = self.g0 + self.slope * i as f32;
+        if i < self.settle { g + self.jump * (1.0 - (i + 1) as f32 / self.settle as f32) } else { g }
+    }
+
+    fn apply(&self, buf: &mut [Vec<f32>], frames: usize) {
+        for c in buf {
+            for (i, x) in c.iter_mut().take(frames).enumerate() {
+                *x *= self.at(i);
+            }
+        }
+    }
 }
 
 fn peak(x: &[f32]) -> f32 {

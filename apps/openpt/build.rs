@@ -9,7 +9,7 @@ fn main() {
     res.set_icon("../../assets/app-icon/openpt.ico")
         .set("ProductName", "OpenPT")
         .set("FileDescription", "OpenPT digital audio workstation")
-        .set("CompanyName", "Learning Machines LLC")
+        .set("CompanyName", "BourrinAudio")
         .set("LegalCopyright", "Copyright (c) the OpenPT authors. MIT OR Apache-2.0.")
         .set("OriginalFilename", "openpt.exe")
         .set("InternalName", "openpt");
